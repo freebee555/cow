@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cyfdecyf/bufio"
+	"bufio"
 )
 
 func TestASCIIToUpper(t *testing.T) {

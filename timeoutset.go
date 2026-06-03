@@ -32,7 +32,7 @@ func (ts *TimeoutSet) has(key string) bool {
 	if !ok {
 		return false
 	}
-	if time.Now().Sub(t) > ts.timeout {
+	if time.Since(t) > ts.timeout {
 		ts.del(key)
 		return false
 	}

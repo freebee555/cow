@@ -4,7 +4,6 @@ import (
 	// "flag"
 	"os"
 	"os/exec"
-	"runtime"
 	// "runtime/pprof"
 	"sync"
 	"syscall"
@@ -59,12 +58,9 @@ func main() {
 		}
 	*/
 
-	if config.Core > 0 {
-		runtime.GOMAXPROCS(config.Core)
-	}
+	// runtime.GOMAXPROCS is no longer needed — Go runtime auto-tunes since 1.5
 
 	go sigHandler()
-	go runSSH()
 	if config.EstimateTimeout {
 		go runEstimateTimeout()
 	} else {

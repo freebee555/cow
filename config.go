@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -12,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cyfdecyf/bufio"
+	"bufio"
 )
 
 const (
@@ -21,17 +20,9 @@ const (
 	defaultEstimateTarget = "example.com"
 )
 
-type LoadBalanceMode byte
-
-const (
-	loadBalanceBackup LoadBalanceMode = iota
-	loadBalanceHash
-	loadBalanceLatency
-)
-
 // allow the same tunnel ports as polipo
 var defaultTunnelAllowedPort = []string{
-	"22", "80", "443", // ssh, http, https
+	"22", "80", "443", // http, https
 	"873",                      // rsync
 	"143", "220", "585", "993", // imap, imap3, imap4-ssl, imaps
 	"109", "110", "473", "995", // pop2, pop3, hybrid-pop, pop3s
@@ -43,11 +34,8 @@ type Config struct {
 	RcFile      string          // config file
 	LogFile     string          // path for log file
 	AlwaysProxy bool            // whether we should alwyas use parent proxy
-	LoadBalance LoadBalanceMode // select load balance mode
 
 	TunnelAllowedPort map[string]bool // allowed ports to create tunnel
-
-	SshServer []string
 
 	// authenticate client
 	UserPasswd     string
@@ -188,83 +176,7 @@ func (p proxyParser) ProxySocks5(val string) {
 	if err := checkServerAddr(val); err != nil {
 		Fatal("parent socks server", err)
 	}
-	parentProxy.add(newSocksParent(val))
-}
-
-func (pp proxyParser) ProxyHttp(val string) {
-	var userPasswd, server string
-
-	arr := strings.Split(val, "@")
-	if len(arr) == 1 {
-		server = arr[0]
-	} else if len(arr) == 2 {
-		userPasswd = arr[0]
-		server = arr[1]
-	} else {
-		Fatal("http parent proxy contains more than one @:", val)
-	}
-
-	if err := checkServerAddr(server); err != nil {
-		Fatal("parent http server", err)
-	}
-
-	config.saveReqLine = true
-
-	parent := newHttpParent(server)
-	parent.initAuth(userPasswd)
-	parentProxy.add(parent)
-}
-
-// Parse method:passwd@server:port
-func parseMethodPasswdServer(val string) (method, passwd, server string, err error) {
-	// Use the right-most @ symbol to seperate method:passwd and server:port.
-	idx := strings.LastIndex(val, "@")
-	if idx == -1 {
-		err = errors.New("requires both encrypt method and password")
-		return
-	}
-
-	methodPasswd := val[:idx]
-	server = val[idx+1:]
-	if err = checkServerAddr(server); err != nil {
-		return
-	}
-
-	// Password can have : inside, but I don't recommend this.
-	arr := strings.SplitN(methodPasswd, ":", 2)
-	if len(arr) != 2 {
-		err = errors.New("method and password should be separated by :")
-		return
-	}
-	method = arr[0]
-	passwd = arr[1]
-	return
-}
-
-// parse shadowsocks proxy
-func (pp proxyParser) ProxySs(val string) {
-	method, passwd, server, err := parseMethodPasswdServer(val)
-	if err != nil {
-		Fatal("shadowsocks parent", err)
-	}
-	parent := newShadowsocksParent(server)
-	parent.initCipher(method, passwd)
-	parentProxy.add(parent)
-}
-
-func (pp proxyParser) ProxyCow(val string) {
-	method, passwd, server, err := parseMethodPasswdServer(val)
-	if err != nil {
-		Fatal("cow parent", err)
-	}
-
-	if err := checkServerAddr(server); err != nil {
-		Fatal("parent cow server", err)
-	}
-
-	config.saveReqLine = true
-	parent := newCowParent(server, method, passwd)
-	parentProxy.add(parent)
+parentProxy.add(newSocksParent(val))
 }
 
 // listenParser provides functions to parse different types of listen addresses
@@ -291,15 +203,20 @@ func (lp listenParser) ListenHttp(val string) {
 	addListenProxy(newHttpProxy(addr, addrInPAC))
 }
 
-func (lp listenParser) ListenCow(val string) {
+func (lp listenParser) ListenSocks5(val string) {
 	if cmdHasListenAddr {
 		return
 	}
-	method, passwd, addr, err := parseMethodPasswdServer(val)
-	if err != nil {
-		Fatal("listen cow", err)
+	arr := strings.Fields(val)
+	if len(arr) > 1 {
+		Fatal("too many fields in listen = socks5://", val)
 	}
-	addListenProxy(newCowProxy(method, passwd, addr))
+
+	addr := arr[0]
+	if err := checkServerAddr(addr); err != nil {
+		Fatal("listen socks5 server", err)
+	}
+	addListenProxy(newSocksProxy(addr))
 }
 
 // configParser provides functions to parse options in config file.
@@ -396,65 +313,10 @@ func (p configParser) ParseSocksParent(val string) {
 	configNeedUpgrade = true
 }
 
-func (p configParser) ParseSshServer(val string) {
-	arr := strings.Split(val, ":")
-	if len(arr) == 2 {
-		val += ":22"
-	} else if len(arr) == 3 {
-		if arr[2] == "" {
-			val += "22"
-		}
-	} else {
-		Fatal("sshServer should be in the form of: user@server:local_socks_port[:server_ssh_port]")
-	}
-	// add created socks server
-	p.ParseSocksParent("127.0.0.1:" + arr[1])
-	config.SshServer = append(config.SshServer, val)
-}
 
-var http struct {
-	parent    *httpParent
-	serverCnt int
-	passwdCnt int
-}
-
-func (p configParser) ParseHttpParent(val string) {
-	if err := checkServerAddr(val); err != nil {
-		Fatal("parent http server", err)
-	}
-	config.saveReqLine = true
-	http.parent = newHttpParent(val)
-	parentProxy.add(http.parent)
-	http.serverCnt++
-	configNeedUpgrade = true
-}
-
-func (p configParser) ParseHttpUserPasswd(val string) {
-	if !isUserPasswdValid(val) {
-		Fatal("httpUserPassword syntax wrong, should be in the form of user:passwd")
-	}
-	if http.passwdCnt >= http.serverCnt {
-		Fatal("must specify httpParent before corresponding httpUserPasswd")
-	}
-	http.parent.initAuth(val)
-	http.passwdCnt++
-}
 
 func (p configParser) ParseAlwaysProxy(val string) {
 	config.AlwaysProxy = parseBool(val, "alwaysProxy")
-}
-
-func (p configParser) ParseLoadBalance(val string) {
-	switch val {
-	case "backup":
-		config.LoadBalance = loadBalanceBackup
-	case "hash":
-		config.LoadBalance = loadBalanceHash
-	case "latency":
-		config.LoadBalance = loadBalanceLatency
-	default:
-		Fatalf("invalid loadBalance mode: %s\n", val)
-	}
 }
 
 func (p configParser) ParseStatFile(val string) {
@@ -473,72 +335,6 @@ func (p configParser) ParseDirectFile(val string) {
 	if err := isFileExists(config.DirectFile); err != nil {
 		Fatal("direct file:", err)
 	}
-}
-
-var shadow struct {
-	parent *shadowsocksParent
-	passwd string
-	method string
-
-	serverCnt int
-	passwdCnt int
-	methodCnt int
-}
-
-func (p configParser) ParseShadowSocks(val string) {
-	if shadow.serverCnt-shadow.passwdCnt > 1 {
-		Fatal("must specify shadowPasswd for every shadowSocks server")
-	}
-	// create new shadowsocks parent if both server and password are given
-	// previously
-	if shadow.parent != nil && shadow.serverCnt == shadow.passwdCnt {
-		if shadow.methodCnt < shadow.serverCnt {
-			shadow.method = ""
-			shadow.methodCnt = shadow.serverCnt
-		}
-		shadow.parent.initCipher(shadow.method, shadow.passwd)
-	}
-	if val == "" { // the final call
-		shadow.parent = nil
-		return
-	}
-	if err := checkServerAddr(val); err != nil {
-		Fatal("shadowsocks server", err)
-	}
-	shadow.parent = newShadowsocksParent(val)
-	parentProxy.add(shadow.parent)
-	shadow.serverCnt++
-	configNeedUpgrade = true
-}
-
-func (p configParser) ParseShadowPasswd(val string) {
-	if shadow.passwdCnt >= shadow.serverCnt {
-		Fatal("must specify shadowSocks before corresponding shadowPasswd")
-	}
-	if shadow.passwdCnt+1 != shadow.serverCnt {
-		Fatal("must specify shadowPasswd for every shadowSocks")
-	}
-	shadow.passwd = val
-	shadow.passwdCnt++
-}
-
-func (p configParser) ParseShadowMethod(val string) {
-	if shadow.methodCnt >= shadow.serverCnt {
-		Fatal("must specify shadowSocks before corresponding shadowMethod")
-	}
-	// shadowMethod is optional
-	shadow.method = val
-	shadow.methodCnt++
-}
-
-func checkShadowsocks() {
-	if shadow.serverCnt != shadow.passwdCnt {
-		Fatal("number of shadowsocks server and password does not match")
-	}
-	// parse the last shadowSocks option again to initialize the last
-	// shadowsocks server
-	parser := configParser{}
-	parser.ParseShadowSocks("")
 }
 
 // Put actual authentication related config parsing in auth.go, so config.go
@@ -678,7 +474,7 @@ func upgradeConfig(rc string, lines []string) {
 			w.WriteString(listen.genConfig() + newLine)
 			// comment out original
 			w.WriteString("#" + line + newLine)
-		case "httpParent", "shadowSocks", "socksParent":
+		case "socksParent":
 			backPool, ok := parentProxy.(*backupParentPool)
 			if !ok {
 				panic("initial parent pool should be backup pool")
@@ -741,7 +537,6 @@ func overrideConfig(oldconfig, override *Config) {
 
 // Must call checkConfig before using config.
 func checkConfig() {
-	checkShadowsocks()
 	// listenAddr must be handled first, as addrInPAC dependends on this.
 	if listenProxy == nil {
 		listenProxy = []Proxy{newHttpProxy(defaultListenAddr, "")}

@@ -9,8 +9,6 @@ import (
 	"io"
 	"log"
 	"os"
-
-	"github.com/cyfdecyf/color"
 )
 
 type infoLogging bool
@@ -48,6 +46,13 @@ func init() {
 	flag.BoolVar(&colorize, "color", false, "colorize log output")
 }
 
+func ansiColor(s, code string) string {
+	if !colorize {
+		return s
+	}
+	return "\x1b[" + code + "m" + s + "\x1b[0m"
+}
+
 func initLog() {
 	logFile = os.Stdout
 	if config.LogFile != "" {
@@ -59,15 +64,10 @@ func initLog() {
 		}
 	}
 	log.SetOutput(logFile)
-	if colorize {
-		color.SetDefaultColor(color.ANSI)
-	} else {
-		color.SetDefaultColor(color.NoColor)
-	}
-	errorLog = log.New(logFile, color.Red("[ERROR] "), log.LstdFlags)
-	debugLog = log.New(logFile, color.Blue("[DEBUG] "), log.LstdFlags)
-	requestLog = log.New(logFile, color.Green("[>>>>>] "), log.LstdFlags)
-	responseLog = log.New(logFile, color.Yellow("[<<<<<] "), log.LstdFlags)
+	errorLog = log.New(logFile, ansiColor("[ERROR] ", "31"), log.LstdFlags)
+	debugLog = log.New(logFile, ansiColor("[DEBUG] ", "34"), log.LstdFlags)
+	requestLog = log.New(logFile, ansiColor("[>>>>>] ", "32"), log.LstdFlags)
+	responseLog = log.New(logFile, ansiColor("[<<<<<] ", "33"), log.LstdFlags)
 }
 
 func (d infoLogging) Printf(format string, args ...interface{}) {

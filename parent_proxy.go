@@ -1,19 +1,13 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	ss "github.com/shadowsocks/shadowsocks-go/shadowsocks"
-	"hash/crc32"
 	"io"
 	"math/rand"
 	"net"
-	"sort"
 	"strconv"
-	"sync"
-	"time"
 )
 
 // Interface that all types of parent proxies should support.
@@ -48,36 +42,16 @@ func initParentPool() {
 		info.Println("no parent proxy server")
 		return
 	}
-	if len(backPool.parent) == 1 && config.LoadBalance != loadBalanceBackup {
-		debug.Println("only 1 parent, no need for load balance")
-		config.LoadBalance = loadBalanceBackup
-	}
-
-	switch config.LoadBalance {
-	case loadBalanceHash:
-		debug.Println("hash parent pool", len(backPool.parent))
-		parentProxy = &hashParentPool{*backPool}
-	case loadBalanceLatency:
-		debug.Println("latency parent pool", len(backPool.parent))
-		go updateParentProxyLatency()
-		parentProxy = newLatencyParentPool(backPool.parent)
-	}
 }
 
 func printParentProxy(parent []ParentWithFail) {
 	debug.Println("avaiable parent proxies:")
 	for _, pp := range parent {
 		switch pc := pp.ParentProxy.(type) {
-		case *shadowsocksParent:
-			debug.Println("\tshadowsocks: ", pc.server)
-		case *httpParent:
-			debug.Println("\thttp parent: ", pc.server)
 		case *socksParent:
 			debug.Println("\tsocks parent: ", pc.server)
-		case *cowParent:
-			debug.Println("\tcow parent: ", pc.server)
 		}
-	}
+}
 }
 
 type ParentWithFail struct {
@@ -101,18 +75,6 @@ func (pp *backupParentPool) add(parent ParentProxy) {
 
 func (pp *backupParentPool) connect(url *URL) (srvconn net.Conn, err error) {
 	return connectInOrder(url, pp.parent, 0)
-}
-
-// Hash load balance strategy:
-// Each host will use a proxy based on a hash value.
-type hashParentPool struct {
-	backupParentPool
-}
-
-func (pp *hashParentPool) connect(url *URL) (srvconn net.Conn, err error) {
-	start := int(crc32.ChecksumIEEE([]byte(url.Host)) % uint32(len(pp.parent)))
-	debug.Printf("hash host %s try %d parent first", url.Host, start)
-	return connectInOrder(url, pp.parent, start)
 }
 
 func (parent *ParentWithFail) connect(url *URL) (srvconn net.Conn, err error) {
@@ -156,318 +118,6 @@ func connectInOrder(url *URL, pp []ParentWithFail, start int) (srvconn net.Conn,
 		}
 	}
 	return nil, err
-}
-
-type ParentWithLatency struct {
-	ParentProxy
-	latency time.Duration
-}
-
-type latencyParentPool struct {
-	parent []ParentWithLatency
-}
-
-func newLatencyParentPool(parent []ParentWithFail) *latencyParentPool {
-	lp := &latencyParentPool{}
-	for _, p := range parent {
-		lp.add(p.ParentProxy)
-	}
-	return lp
-}
-
-func (pp *latencyParentPool) empty() bool {
-	return len(pp.parent) == 0
-}
-
-func (pp *latencyParentPool) add(parent ParentProxy) {
-	pp.parent = append(pp.parent, ParentWithLatency{parent, 0})
-}
-
-// Sort interface.
-func (pp *latencyParentPool) Len() int {
-	return len(pp.parent)
-}
-
-func (pp *latencyParentPool) Swap(i, j int) {
-	p := pp.parent
-	p[i], p[j] = p[j], p[i]
-}
-
-func (pp *latencyParentPool) Less(i, j int) bool {
-	p := pp.parent
-	return p[i].latency < p[j].latency
-}
-
-const latencyMax = time.Hour
-
-var latencyMutex sync.RWMutex
-
-func (pp *latencyParentPool) connect(url *URL) (srvconn net.Conn, err error) {
-	var lp []ParentWithLatency
-	// Read slice first.
-	latencyMutex.RLock()
-	lp = pp.parent
-	latencyMutex.RUnlock()
-
-	var skipped []int
-	nproxy := len(lp)
-	if nproxy == 0 {
-		return nil, errors.New("no parent proxy")
-	}
-
-	for i := 0; i < nproxy; i++ {
-		parent := lp[i]
-		if parent.latency >= latencyMax {
-			skipped = append(skipped, i)
-			continue
-		}
-		if srvconn, err = parent.connect(url); err == nil {
-			debug.Println("lowest latency proxy", parent.getServer())
-			return
-		}
-		parent.latency = latencyMax
-	}
-	// last resort, try skipped one, not likely to succeed
-	for _, skippedId := range skipped {
-		if srvconn, err = lp[skippedId].connect(url); err == nil {
-			return
-		}
-	}
-	return nil, err
-}
-
-func (parent *ParentWithLatency) updateLatency(wg *sync.WaitGroup) {
-	defer wg.Done()
-	proxy := parent.ParentProxy
-	server := proxy.getServer()
-
-	host, port, err := net.SplitHostPort(server)
-	if err != nil {
-		panic("split host port parent server error" + err.Error())
-	}
-
-	// Resolve host name first, so latency does not include resolve time.
-	ip, err := net.LookupHost(host)
-	if err != nil {
-		parent.latency = latencyMax
-		return
-	}
-	ipPort := net.JoinHostPort(ip[0], port)
-
-	const N = 3
-	var total time.Duration
-	for i := 0; i < N; i++ {
-		now := time.Now()
-		cn, err := net.DialTimeout("tcp", ipPort, dialTimeout)
-		if err != nil {
-			debug.Println("latency update dial:", err)
-			total += time.Minute // 1 minute as penalty
-			continue
-		}
-		total += time.Now().Sub(now)
-		cn.Close()
-
-		time.Sleep(5 * time.Millisecond)
-	}
-	parent.latency = total / N
-	debug.Println("latency", server, parent.latency)
-}
-
-func (pp *latencyParentPool) updateLatency() {
-	// Create a copy, update latency for the copy.
-	var cp latencyParentPool
-	cp.parent = append(cp.parent, pp.parent...)
-
-	// cp.parent is value instead of pointer, if we use `_, p := range cp.parent`,
-	// the value in cp.parent will not be updated.
-	var wg sync.WaitGroup
-	wg.Add(len(cp.parent))
-	for i, _ := range cp.parent {
-		cp.parent[i].updateLatency(&wg)
-	}
-	wg.Wait()
-
-	// Sort according to latency.
-	sort.Stable(&cp)
-	debug.Println("latency lowest proxy", cp.parent[0].getServer())
-
-	// Update parent slice.
-	latencyMutex.Lock()
-	pp.parent = cp.parent
-	latencyMutex.Unlock()
-}
-
-func updateParentProxyLatency() {
-	lp, ok := parentProxy.(*latencyParentPool)
-	if !ok {
-		return
-	}
-
-	for {
-		lp.updateLatency()
-		time.Sleep(60 * time.Second)
-	}
-}
-
-// http parent proxy
-type httpParent struct {
-	server     string
-	userPasswd string // for upgrade config
-	authHeader []byte
-}
-
-type httpConn struct {
-	net.Conn
-	parent *httpParent
-}
-
-func (s httpConn) String() string {
-	return "http parent proxy " + s.parent.server
-}
-
-func newHttpParent(server string) *httpParent {
-	return &httpParent{server: server}
-}
-
-func (hp *httpParent) getServer() string {
-	return hp.server
-}
-
-func (hp *httpParent) genConfig() string {
-	if hp.userPasswd != "" {
-		return fmt.Sprintf("proxy = http://%s@%s", hp.userPasswd, hp.server)
-	} else {
-		return fmt.Sprintf("proxy = http://%s", hp.server)
-	}
-}
-
-func (hp *httpParent) initAuth(userPasswd string) {
-	if userPasswd == "" {
-		return
-	}
-	hp.userPasswd = userPasswd
-	b64 := base64.StdEncoding.EncodeToString([]byte(userPasswd))
-	hp.authHeader = []byte(headerProxyAuthorization + ": Basic " + b64 + CRLF)
-}
-
-func (hp *httpParent) connect(url *URL) (net.Conn, error) {
-	c, err := net.Dial("tcp", hp.server)
-	if err != nil {
-		errl.Printf("can't connect to http parent %s for %s: %v\n",
-			hp.server, url.HostPort, err)
-		return nil, err
-	}
-	debug.Printf("connected to: %s via http parent: %s\n",
-		url.HostPort, hp.server)
-	return httpConn{c, hp}, nil
-}
-
-// shadowsocks parent proxy
-type shadowsocksParent struct {
-	server string
-	method string // method and passwd are for upgrade config
-	passwd string
-	cipher *ss.Cipher
-}
-
-type shadowsocksConn struct {
-	net.Conn
-	parent *shadowsocksParent
-}
-
-func (s shadowsocksConn) String() string {
-	return "shadowsocks proxy " + s.parent.server
-}
-
-// In order to use parent proxy in the order specified in the config file, we
-// insert an uninitialized proxy into parent proxy list, and initialize it
-// when all its config have been parsed.
-
-func newShadowsocksParent(server string) *shadowsocksParent {
-	return &shadowsocksParent{server: server}
-}
-
-func (sp *shadowsocksParent) getServer() string {
-	return sp.server
-}
-
-func (sp *shadowsocksParent) genConfig() string {
-	method := sp.method
-	if method == "" {
-		method = "table"
-	}
-	return fmt.Sprintf("proxy = ss://%s:%s@%s", method, sp.passwd, sp.server)
-}
-
-func (sp *shadowsocksParent) initCipher(method, passwd string) {
-	sp.method = method
-	sp.passwd = passwd
-	cipher, err := ss.NewCipher(method, passwd)
-	if err != nil {
-		Fatal("create shadowsocks cipher:", err)
-	}
-	sp.cipher = cipher
-}
-
-func (sp *shadowsocksParent) connect(url *URL) (net.Conn, error) {
-	c, err := ss.Dial(url.HostPort, sp.server, sp.cipher.Copy())
-	if err != nil {
-		errl.Printf("can't connect to shadowsocks parent %s for %s: %v\n",
-			sp.server, url.HostPort, err)
-		return nil, err
-	}
-	debug.Println("connected to:", url.HostPort, "via shadowsocks:", sp.server)
-	return shadowsocksConn{c, sp}, nil
-}
-
-// cow parent proxy
-type cowParent struct {
-	server string
-	method string
-	passwd string
-	cipher *ss.Cipher
-}
-
-type cowConn struct {
-	net.Conn
-	parent *cowParent
-}
-
-func (s cowConn) String() string {
-	return "cow proxy " + s.parent.server
-}
-
-func newCowParent(srv, method, passwd string) *cowParent {
-	cipher, err := ss.NewCipher(method, passwd)
-	if err != nil {
-		Fatal("create cow cipher:", err)
-	}
-	return &cowParent{srv, method, passwd, cipher}
-}
-
-func (cp *cowParent) getServer() string {
-	return cp.server
-}
-
-func (cp *cowParent) genConfig() string {
-	method := cp.method
-	if method == "" {
-		method = "table"
-	}
-	return fmt.Sprintf("proxy = cow://%s:%s@%s", method, cp.passwd, cp.server)
-}
-
-func (cp *cowParent) connect(url *URL) (net.Conn, error) {
-	c, err := net.Dial("tcp", cp.server)
-	if err != nil {
-		errl.Printf("can't connect to cow parent %s for %s: %v\n",
-			cp.server, url.HostPort, err)
-		return nil, err
-	}
-	debug.Printf("connected to: %s via cow parent: %s\n",
-		url.HostPort, cp.server)
-	ssconn := ss.NewConn(c, cp.cipher.Copy())
-	return cowConn{ssconn, cp}, nil
 }
 
 // For socks documentation, refer to rfc 1928 http://www.ietf.org/rfc/rfc1928.txt

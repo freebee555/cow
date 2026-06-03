@@ -6,8 +6,6 @@ import (
 	"time"
 )
 
-var _ = os.Remove
-
 func TestNetworkBad(t *testing.T) {
 	if networkBad() {
 		t.Error("Network by default should be good")

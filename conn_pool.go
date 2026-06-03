@@ -90,12 +90,6 @@ func (cp *ConnPool) Get(hostPort string, asDirect bool) (sv *serverConn) {
 }
 
 func (cp *ConnPool) Put(sv *serverConn) {
-	// Multiplexing connections.
-	switch sv.Conn.(type) {
-	case httpConn, cowConn:
-		putConnToChan(sv, cp.muxConn, "muxConn")
-		return
-	}
 
 	// Site specific connections.
 	cp.RLock()

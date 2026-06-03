@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/cyfdecyf/bufio"
+	"bufio"
 	"net"
 	"strconv"
 	"strings"
@@ -78,7 +78,7 @@ func (r *Request) reset() {
 		r.rawByte = b
 		r.raw = raw
 	} else {
-		r.rawByte = httpBuf.Get()
+		r.rawByte = httpBufPool.Get().([]byte)
 		r.raw = bytes.NewBuffer(r.rawByte[:0]) // must use 0 length slice
 	}
 }
@@ -127,7 +127,7 @@ func (r *Request) hasSent() bool {
 
 func (r *Request) releaseBuf() {
 	if r.raw != nil {
-		httpBuf.Put(r.rawByte)
+		httpBufPool.Put(r.rawByte)
 		r.rawByte = nil
 		r.raw = nil
 	}
@@ -187,14 +187,14 @@ func (rp *Response) reset() {
 		rp.rawByte = b
 		rp.raw = raw
 	} else {
-		rp.rawByte = httpBuf.Get()
+		rp.rawByte = httpBufPool.Get().([]byte)
 		rp.raw = bytes.NewBuffer(rp.rawByte[:0])
 	}
 }
 
 func (rp *Response) releaseBuf() {
 	if rp.raw != nil {
-		httpBuf.Put(rp.rawByte)
+		httpBufPool.Put(rp.rawByte)
 		rp.rawByte = nil
 		rp.raw = nil
 	}

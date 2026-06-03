@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"github.com/cyfdecyf/bufio"
+	"bufio"
 	"strings"
 	"testing"
 )

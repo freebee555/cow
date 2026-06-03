@@ -2,21 +2,16 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"math/rand"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/cyfdecyf/bufio"
+	"bufio"
 )
-
-func init() {
-	rand.Seed(time.Now().Unix())
-}
 
 // VisitCnt and SiteStat are used to track how many times a site is visited.
 // With this information: COW knows which sites are frequently visited, and
@@ -44,7 +39,7 @@ func (d Date) MarshalJSON() ([]byte, error) {
 
 func (d *Date) UnmarshalJSON(input []byte) error {
 	if len(input) != len(dateLayout)+2 {
-		return errors.New(fmt.Sprintf("unmarshaling date: invalid input %s", string(input)))
+		return fmt.Errorf("unmarshaling date: invalid input %s", string(input))
 	}
 	input = input[1 : len(dateLayout)+1]
 	t, err := time.Parse(dateLayout, string(input))
@@ -77,7 +72,7 @@ func (vc *VisitCnt) userSpecified() bool {
 const siteStaleThreshold = 10 * 24 * time.Hour
 
 func (vc *VisitCnt) isStale() bool {
-	return time.Now().Sub(time.Time(vc.Recent)) > siteStaleThreshold
+	return time.Since(time.Time(vc.Recent)) > siteStaleThreshold
 }
 
 // shouldNotSave returns true if the a VisitCnt is not visited for a long time
@@ -89,7 +84,7 @@ func (vc *VisitCnt) shouldNotSave() bool {
 const tmpBlockedTimeout = 2 * time.Minute
 
 func (vc *VisitCnt) AsTempBlocked() bool {
-	return time.Now().Sub(vc.blockedOn) < tmpBlockedTimeout
+	return time.Since(vc.blockedOn) < tmpBlockedTimeout
 }
 
 func (vc *VisitCnt) AsDirect() bool {
@@ -258,7 +253,7 @@ func (ss *SiteStat) store(statPath string) (err error) {
 	if ss.Update == Date(zeroTime) {
 		ss.Update = Date(time.Now())
 	}
-	if now.Sub(time.Time(ss.Update)) > siteStaleThreshold {
+	if time.Since(time.Time(ss.Update)) > siteStaleThreshold {
 		// Not updated for a long time, don't drop any record
 		savedSS = ss
 		// Changing update time too fast will also drop useful record
@@ -289,7 +284,7 @@ func (ss *SiteStat) store(statPath string) (err error) {
 	// Ensures atomic update to stat file to avoid file damage.
 
 	// Create tmp file inside config firectory to avoid cross FS rename.
-	f, err := ioutil.TempFile(config.dir, "stat")
+	f, err := os.CreateTemp(config.dir, "stat")
 	if err != nil {
 		errl.Println("create tmp file to store stat", err)
 		return
@@ -393,7 +388,7 @@ func (ss *SiteStat) load(file string) (err error) {
 		return
 	}
 	defer f.Close()
-	b, err := ioutil.ReadAll(f)
+	b, err := io.ReadAll(f)
 	if err != nil {
 		errl.Println("Error reading site stat:", err)
 		return

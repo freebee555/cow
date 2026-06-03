@@ -5,7 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"github.com/cyfdecyf/bufio"
+	"bufio"
 	"net"
 	"os"
 	"strconv"
@@ -288,11 +288,11 @@ func authDigest(conn *clientConn, r *Request, keyVal string) error {
 	}
 	nonceTime, err := strconv.ParseInt(authHeader["nonce"], 16, 64)
 	if err != nil {
-		return fmt.Errorf("auth: nonce %v", err)
+		return fmt.Errorf("auth: nonce: %w", err)
 	}
 	// If nonce time too early, reject. iOS will create a new connection to do
 	// authentication.
-	if time.Now().Sub(time.Unix(nonceTime, 0)) > time.Minute {
+	if time.Since(time.Unix(nonceTime, 0)) > time.Minute {
 		return errAuthRequired
 	}
 
@@ -344,13 +344,13 @@ func authUserPasswd(conn *clientConn, r *Request) (err error) {
 	}
 	buf := new(bytes.Buffer)
 	if err := auth.template.Execute(buf, data); err != nil {
-		return fmt.Errorf("error generating auth response: %v", err)
+		return fmt.Errorf("error generating auth response: %w", err)
 	}
 	if bool(debug) && verbose {
 		debug.Printf("authorization response:\n%s", buf.String())
 	}
 	if _, err := conn.Write(buf.Bytes()); err != nil {
-		return fmt.Errorf("send auth response error: %v", err)
+		return fmt.Errorf("send auth response error: %w", err)
 	}
 	return errAuthRequired
 }

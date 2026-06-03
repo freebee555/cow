@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -9,10 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/cyfdecyf/bufio"
-	"github.com/cyfdecyf/leakybuf"
-	ss "github.com/shadowsocks/shadowsocks-go/shadowsocks"
 )
 
 // As I'm using ReadSlice to read line, it's possible to get
@@ -31,7 +29,9 @@ const httpBufSize = 8192
 
 // Hold at most 4MB memory as buffer for parsing http request/response and
 // holding post data.
-var httpBuf = leakybuf.NewLeakyBuf(512, httpBufSize)
+var httpBufPool = sync.Pool{
+	New: func() any { return make([]byte, httpBufSize) },
+}
 
 // If no keep-alive header in response, use this as the keep-alive value.
 const defaultServerConnTimeout = 15 * time.Second
@@ -186,57 +186,45 @@ func (hp *httpProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 		c := newClientConn(conn, hp)
 		go c.serve()
 
-	}
+}
 }
 
-type cowProxy struct {
-	addr   string
-	method string
-	passwd string
-	cipher *ss.Cipher
+// SOCKS5 listen mode
+type socksProxy struct {
+	addr string
 }
 
-func newCowProxy(method, passwd, addr string) *cowProxy {
-	cipher, err := ss.NewCipher(method, passwd)
+func newSocksProxy(addr string) *socksProxy {
+	return &socksProxy{addr}
+}
+
+func (sp *socksProxy) Addr() string {
+	return sp.addr
+}
+
+func (sp *socksProxy) genConfig() string {
+	return fmt.Sprintf("listen = socks5://%s", sp.addr)
+}
+
+func (sp *socksProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
+	defer wg.Done()
+	ln, err := net.Listen("tcp", sp.addr)
 	if err != nil {
-		Fatal("can't initialize cow proxy server", err)
-	}
-	return &cowProxy{addr, method, passwd, cipher}
-}
-
-func (cp *cowProxy) genConfig() string {
-	method := cp.method
-	if method == "" {
-		method = "table"
-	}
-	return fmt.Sprintf("listen = cow://%s:%s@%s", method, cp.passwd, cp.addr)
-}
-
-func (cp *cowProxy) Addr() string {
-	return cp.addr
-}
-
-func (cp *cowProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
-	defer func() {
-		wg.Done()
-	}()
-
-	ln, err := net.Listen("tcp", cp.addr)
-	if err != nil {
-		fmt.Println("listen cow failed:", err)
+		fmt.Println("listen socks5 failed:", err)
 		return
 	}
-	info.Printf("COW %s cow proxy address %s\n", version, cp.addr)
 	var exit bool
 	go func() {
 		<-quit
 		exit = true
 		ln.Close()
 	}()
+	info.Printf("COW %s listen socks5 %s\n", version, sp.addr)
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil && !exit {
-			errl.Printf("cow proxy(%s) accept %v\n", ln.Addr(), err)
+			errl.Printf("socks5 proxy(%s) accept %v\n", ln.Addr(), err)
 			if isErrTooManyOpenFd(err) {
 				connPool.CloseAll()
 			}
@@ -244,21 +232,178 @@ func (cp *cowProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 			continue
 		}
 		if exit {
-			debug.Println("exiting cow listner")
+			debug.Println("exiting the socks5 listener")
 			break
 		}
-		ssConn := ss.NewConn(conn, cp.cipher.Copy())
-		c := newClientConn(ssConn, cp)
-		go c.serve()
+		if debug {
+			debug.Printf("socks5(%s) client connected\n", conn.RemoteAddr())
+		}
+		go handleSocksConnection(conn)
 	}
 }
 
+// handleSocksConnection performs SOCKS5 server-side handshake (RFC 1928),
+// routes the target through COW's decision engine, and relays data bidirectionally.
+func handleSocksConnection(clientConn net.Conn) {
+	defer clientConn.Close()
+
+	// Stage 1: Version/Method negotiation (client -> server)
+	// Read: [VER(1), NMETHODS(1), METHODS(NMETHODS)]
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(clientConn, header); err != nil {
+		return
+	}
+	nMethods := int(header[1])
+	methods := make([]byte, nMethods)
+	if _, err := io.ReadFull(clientConn, methods); err != nil {
+		return
+	}
+	// Reply: [VER(0x05), METHOD(0x00 = no auth)]
+	if _, err := clientConn.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+
+	// Stage 2: Read CONNECT request
+	// Read first 4 bytes: [VER, CMD, RSV, ATYP]
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(clientConn, req); err != nil {
+		return
+	}
+	// Only support CONNECT command
+	if req[1] != 0x01 {
+		sendSocksReply(clientConn, 0x07) // Command not supported
+		return
+	}
+
+	var hostPort string
+	switch req[3] { // ATYP
+	case 0x01: // IPv4
+		addr := make([]byte, 4+2) // 4 bytes IP + 2 bytes port
+		if _, err := io.ReadFull(clientConn, addr); err != nil {
+			return
+		}
+		ip := net.IP(addr[0:4])
+		port := binary.BigEndian.Uint16(addr[4:6])
+		hostPort = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
+
+	case 0x03: // Domain name
+		lenBuf := make([]byte, 1)
+		if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
+			return
+		}
+		domainLen := int(lenBuf[0])
+		domainAndPort := make([]byte, domainLen+2)
+		if _, err := io.ReadFull(clientConn, domainAndPort); err != nil {
+			return
+		}
+		host := string(domainAndPort[0:domainLen])
+		port := binary.BigEndian.Uint16(domainAndPort[domainLen:])
+		hostPort = net.JoinHostPort(host, fmt.Sprintf("%d", port))
+
+	case 0x04: // IPv6
+		addr := make([]byte, 16+2)
+		if _, err := io.ReadFull(clientConn, addr); err != nil {
+			return
+		}
+		ip := net.IP(addr[0:16])
+		port := binary.BigEndian.Uint16(addr[16:18])
+		hostPort = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
+
+	default:
+		sendSocksReply(clientConn, 0x08) // Address type not supported
+		return
+	}
+
+	if debug {
+		debug.Printf("socks5 connect request to %s\n", hostPort)
+	}
+
+// Stage 3: Route through COW's decision engine
+	var url URL
+	url.ParseHostPort(hostPort)
+
+	siteInfo := siteStat.GetVisitCnt(&url)
+	var srvconn net.Conn
+	var err error
+	isDirect := false
+
+	if config.AlwaysProxy {
+		if srvconn, err = parentProxy.connect(&url); err != nil {
+			repCode := socksErrToReply(err)
+			sendSocksReply(clientConn, repCode)
+			return
+		}
+	} else if siteInfo.AsBlocked() && !parentProxy.empty() {
+		if srvconn, err = parentProxy.connect(&url); err == nil {
+			// parent worked, site was blocked
+		} else if !siteInfo.AlwaysBlocked() && !siteInfo.AsTempBlocked() {
+			if srvconn, err = connectDirect(&url, siteInfo); err == nil {
+				isDirect = true
+			}
+		}
+	} else {
+		if srvconn, err = connectDirect(&url, siteInfo); err == nil {
+			isDirect = true
+		} else if !parentProxy.empty() && !siteInfo.AlwaysDirect() {
+			if srvconn, err = parentProxy.connect(&url); err == nil {
+				siteStat.TempBlocked(&url)
+			}
+		}
+	}
+
+	if err != nil {
+		repCode := socksErrToReply(err)
+		sendSocksReply(clientConn, repCode)
+		return
+	}
+	defer srvconn.Close()
+
+	// Record visit statistics for learning
+	if !config.AlwaysProxy {
+		if isDirect {
+			siteInfo.DirectVisit()
+		}
+	}
+
+	// Stage 4: Reply success to client
+	if _, err := clientConn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+
+	// Stage 5: Bidirectional relay
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		io.Copy(srvconn, clientConn)
+	}()
+	go func() {
+		defer wg.Done()
+		io.Copy(clientConn, srvconn)
+	}()
+	wg.Wait()
+}
+
+func socksErrToReply(err error) byte {
+	if err == nil {
+		return 0x00
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		return 0x03 // Network unreachable
+	}
+	return 0x01 // General failure
+}
+
+func sendSocksReply(conn net.Conn, rep byte) {
+	conn.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+}
+
 func newClientConn(cli net.Conn, proxy Proxy) *clientConn {
-	buf := httpBuf.Get()
+	buf := httpBufPool.Get().([]byte)
 	c := &clientConn{
 		Conn:  cli,
 		buf:   buf,
-		bufRd: bufio.NewReaderFromBuf(cli, buf),
+		bufRd: NewReaderFromBuf(cli, buf),
 		proxy: proxy,
 	}
 	if debug {
@@ -271,7 +416,7 @@ func newClientConn(cli net.Conn, proxy Proxy) *clientConn {
 func (c *clientConn) releaseBuf() {
 	if c.bufRd != nil {
 		// debug.Println("release client buffer")
-		httpBuf.Put(c.buf)
+		httpBufPool.Put(c.buf)
 		c.buf = nil
 		c.bufRd = nil
 	}
@@ -287,19 +432,11 @@ func (c *clientConn) Close() {
 }
 
 func (c *clientConn) setReadTimeout(msg string) {
-	// Always keep connections alive for cow conn from client for more reuse.
-	// For other client connections, set read timeout so we can close the
-	// connection after a period of idle to reduce number of open connections.
-	if _, ok := c.Conn.(*ss.Conn); !ok {
-		// make actual timeout a little longer than keep-alive value sent to client
-		setConnReadTimeout(c.Conn, clientConnTimeout+2*time.Second, msg)
-	}
+	setConnReadTimeout(c.Conn, clientConnTimeout+2*time.Second, msg)
 }
 
 func (c *clientConn) unsetReadTimeout(msg string) {
-	if _, ok := c.Conn.(*ss.Conn); !ok {
-		unsetConnReadTimeout(c.Conn, msg)
-	}
+	unsetConnReadTimeout(c.Conn, msg)
 }
 
 // Listen address as key, not including port part.
@@ -442,10 +579,6 @@ func (c *clientConn) serve() {
 	var err error
 
 	var authed bool
-	// For cow proxy server, authentication is done by matching password.
-	if _, ok := c.proxy.(*cowProxy); ok {
-		authed = true
-	}
 
 	defer func() {
 		r.releaseBuf()
@@ -558,8 +691,7 @@ func (c *clientConn) serve() {
 			return
 		}
 		// Put server connection to pool, so other clients can use it.
-		_, isCowConn := sv.Conn.(cowConn)
-		if rp.ConnectionKeepAlive || isCowConn {
+		if rp.ConnectionKeepAlive {
 			if debug {
 				debug.Printf("cli(%s) connPool put %s", c.RemoteAddr(), sv.hostPort)
 			}
@@ -906,15 +1038,15 @@ func (sv *serverConn) updateVisit() {
 
 func (sv *serverConn) initBuf() {
 	if sv.bufRd == nil {
-		sv.buf = httpBuf.Get()
-		sv.bufRd = bufio.NewReaderFromBuf(sv, sv.buf)
+		sv.buf = httpBufPool.Get().([]byte)
+		sv.bufRd = NewReaderFromBuf(sv, sv.buf)
 	}
 }
 
 func (sv *serverConn) releaseBuf() {
 	if sv.bufRd != nil {
 		// debug.Println("release server buffer")
-		httpBuf.Put(sv.buf)
+		httpBufPool.Put(sv.buf)
 		sv.buf = nil
 		sv.bufRd = nil
 	}
@@ -964,14 +1096,10 @@ func (sv *serverConn) maybeSSLErr(cliStart time.Time) bool {
 	// If client closes connection very soon, maybe there's SSL error, maybe
 	// not (e.g. user stopped request).
 	// COW can't tell which is the case, so this detection is not reliable.
-	return sv.state > svConnected && time.Now().Sub(cliStart) < sslLeastDuration
+	return sv.state > svConnected && time.Since(cliStart) < sslLeastDuration
 }
 
 func (sv *serverConn) mayBeClosed() bool {
-	if _, ok := sv.Conn.(cowConn); ok {
-		debug.Println("cow parent would keep alive")
-		return false
-	}
 	return time.Now().After(sv.willCloseOn)
 }
 
@@ -981,12 +1109,14 @@ const connectBufSize = 4096
 
 // Hold at most 2M memory for connection buffer. This can support 256
 // concurrent connect method.
-var connectBuf = leakybuf.NewLeakyBuf(512, connectBufSize)
+var connectBufPool = sync.Pool{
+	New: func() any { return make([]byte, connectBufSize) },
+}
 
 func copyServer2Client(sv *serverConn, c *clientConn, r *Request) (err error) {
-	buf := connectBuf.Get()
+	buf := connectBufPool.Get().([]byte)
 	defer func() {
-		connectBuf.Put(buf)
+		connectBufPool.Put(buf)
 	}()
 
 	/*
@@ -1113,9 +1243,9 @@ func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped not
 	if config.DetectSSLErr {
 		start = time.Now()
 	}
-	buf := connectBuf.Get()
+	buf := connectBufPool.Get().([]byte)
 	defer func() {
-		connectBuf.Put(buf)
+		connectBufPool.Put(buf)
 	}()
 	for {
 		// debug.Println("cli->srv")
@@ -1163,18 +1293,7 @@ var connEstablished = []byte("HTTP/1.1 200 Tunnel established\r\n\r\n")
 func (sv *serverConn) doConnect(r *Request, c *clientConn) (err error) {
 	r.state = rsCreated
 
-	_, isHttpConn := sv.Conn.(httpConn)
-	_, isCowConn := sv.Conn.(cowConn)
-	if isHttpConn || isCowConn {
-		if debug {
-			debug.Printf("cli(%s) send CONNECT request to parent\n", c.RemoteAddr())
-		}
-		if err = sv.sendHTTPProxyRequestHeader(r, c); err != nil {
-			debug.Printf("cli(%s) error send CONNECT request to parent: %v\n",
-				c.RemoteAddr(), err)
-			return err
-		}
-	} else if !r.isRetry() {
+	if !r.isRetry() {
 		// debug.Printf("send connection confirmation to %s->%s\n", c.RemoteAddr(), r.URL.HostPort)
 		if _, err = c.Write(connEstablished); err != nil {
 			debug.Printf("cli(%s) error send 200 Connecion established: %v\n",
@@ -1210,37 +1329,8 @@ func (sv *serverConn) doConnect(r *Request, c *clientConn) (err error) {
 	return
 }
 
-func (sv *serverConn) sendHTTPProxyRequestHeader(r *Request, c *clientConn) (err error) {
-	if _, err = sv.Write(r.proxyRequestLine()); err != nil {
-		return c.handleServerWriteError(r, sv, err,
-			"send proxy request line to http parent")
-	}
-	if hc, ok := sv.Conn.(httpConn); ok && hc.parent.authHeader != nil {
-		// Add authorization header for parent http proxy
-		if _, err = sv.Write(hc.parent.authHeader); err != nil {
-			return c.handleServerWriteError(r, sv, err,
-				"send proxy authorization header to http parent")
-		}
-	}
-	// When retry, body is in raw buffer.
-	if _, err = sv.Write(r.rawHeaderBody()); err != nil {
-		return c.handleServerWriteError(r, sv, err,
-			"send proxy request header to http parent")
-	}
-	/*
-		if bool(dbgRq) && verbose {
-			debug.Printf("request to http proxy:\n%s%s", r.proxyRequestLine(), r.rawHeaderBody())
-		}
-	*/
-	return
-}
-
 func (sv *serverConn) sendRequestHeader(r *Request, c *clientConn) (err error) {
 	// Send request to the server
-	switch sv.Conn.(type) {
-	case httpConn, cowConn:
-		return sv.sendHTTPProxyRequestHeader(r, c)
-	}
 	/*
 		if bool(debug) && verbose {
 			debug.Printf("request to server\n%s", r.rawRequest())
@@ -1341,7 +1431,7 @@ func sendBodyChunked(w io.Writer, r *bufio.Reader, rdSize int) (err error) {
 	for {
 		var s []byte
 		// Read chunk size line, ignore chunk extension if any.
-		if s, err = r.PeekSlice('\n'); err != nil {
+		if s, err = PeekSlice(r, '\n'); err != nil {
 			errl.Println("peek chunk size:", err)
 			return
 		}
@@ -1366,7 +1456,7 @@ func sendBodyChunked(w io.Writer, r *bufio.Reader, rdSize int) (err error) {
 			}
 		*/
 		if size == 0 {
-			r.Skip(len(s))
+			Skip(r, len(s))
 			if err = skipCRLF(r); err != nil {
 				return
 			}
@@ -1393,7 +1483,7 @@ func sendBodySplitIntoChunk(w io.Writer, r *bufio.Reader) (err error) {
 	// debug.Printf("sendBodySplitIntoChunk called\n")
 	var b []byte
 	for {
-		b, err = r.ReadNext()
+		b, err = ReadNext(r)
 		// debug.Println("split into chunk n =", n, "err =", err)
 		if err != nil {
 			if err == io.EOF {

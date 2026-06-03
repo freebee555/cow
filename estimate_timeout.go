@@ -23,8 +23,8 @@ var readTimeout = defaultReadTimeout
 // considering non-blocked sites as blocked when network connection is bad.
 func estimateTimeout(host string, payload []byte) {
 	//debug.Println("estimating timeout")
-	buf := connectBuf.Get()
-	defer connectBuf.Put(buf)
+	buf := connectBufPool.Get().([]byte)
+	defer connectBufPool.Put(buf)
 	var est time.Duration
 	start := time.Now()
 	c, err := net.Dial("tcp", host+":80")
@@ -35,7 +35,7 @@ func estimateTimeout(host string, payload []byte) {
 	}
 	defer c.Close()
 
-	est = time.Now().Sub(start) * 5
+	est = time.Since(start) * 5
 	// debug.Println("estimated dialTimeout:", est)
 	if est > maxTimeout {
 		est = maxTimeout
@@ -64,7 +64,7 @@ func estimateTimeout(host string, payload []byte) {
 			host, err)
 		goto onErr
 	}
-	est = time.Now().Sub(start) * 10
+	est = time.Since(start) * 10
 	// debug.Println("estimated read timeout:", est)
 	if est > maxTimeout {
 		est = maxTimeout

@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cyfdecyf/bufio"
+	"bufio"
 )
 
 const isWindows = runtime.GOOS == "windows"
@@ -169,7 +169,7 @@ func ParseIntFromBytes(b []byte, base int) (n int64, err error) {
 	// Refer to: http://code.google.com/p/go/issues/detail?id=2632
 	// That's why I created this function.
 	if base != 10 && base != 16 {
-		err = errors.New(fmt.Sprintf("invalid base: %d", base))
+		err = fmt.Errorf("invalid base: %d", base)
 		return
 	}
 	if len(b) == 0 {
@@ -189,12 +189,12 @@ func ParseIntFromBytes(b []byte, base int) (n int64, err error) {
 		v := digitTbl[d]
 		if v == -1 {
 			n = 0
-			err = errors.New(fmt.Sprintf("invalid number: %s", b))
+			err = fmt.Errorf("invalid number: %s", b)
 			return
 		}
 		if int(v) >= base {
 			n = 0
-			err = errors.New(fmt.Sprintf("invalid base %d number: %s", base, b))
+			err = fmt.Errorf("invalid base %d number: %s", base, b)
 			return
 		}
 		n *= int64(base)
@@ -253,9 +253,9 @@ func copyN(dst io.Writer, src *bufio.Reader, n, rdSize int) (err error) {
 		var b []byte
 		var er error
 		if n > rdSize {
-			b, er = src.ReadN(rdSize)
+			b, er = ReadN(src, rdSize)
 		} else {
-			b, er = src.ReadN(n)
+			b, er = ReadN(src, n)
 		}
 		nr := len(b)
 		n -= nr
