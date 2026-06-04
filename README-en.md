@@ -1,97 +1,131 @@
 # COW (Climb Over the Wall) proxy
 
-COW is a HTTP proxy to simplify bypassing the great firewall. It tries to automatically identify blocked websites and only use parent proxy for those sites.
+COW is a smart HTTP / SOCKS5 proxy server that automatically detects blocked websites and only routes them through a parent proxy.
 
-Current version: 0.9.8 [CHANGELOG](CHANGELOG)
-[![Build Status](https://travis-ci.org/cyfdecyf/cow.png?branch=master)](https://travis-ci.org/cyfdecyf/cow)
+Current version: 0.10.0 (modernized)
 
 ## Features
 
-- As a HTTP proxy, can be used by mobile devices
-- Supports HTTP, SOCKS5, [shadowsocks](https://github.com/clowwindy/shadowsocks/wiki/Shadowsocks-%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E) and COW itself as parent proxy
-  - Supports simple load balancing between multiple parent proxies
-- Automatically identify blocked websites, only use parent proxy for those sites
-- Generate and serve PAC file for browser to bypass COW for best performance
-  - Contain domains that can be directly accessed (recorded accoring to your visit history)
+- **HTTP proxy mode** — standard HTTP proxy, configure your browser and go
+- **SOCKS5 listener mode** — native SOCKS5 server for any SOCKS5 client (curl, ssh, browser extensions, etc.)
+- **SOCKS5 parent proxy** — SOCKS5 upstream only, supports multiple addresses with automatic failover
+- **Smart routing** — learns which sites are blocked, switches between direct and proxy automatically
+- **PAC auto-generation** — directly accessible domains are added to PAC for faster browsing
+- **Built-in domain lists** — common Chinese direct-access sites (social, video, banking, shopping)
+- **Client authentication** — username/password support
 
-# Quickstart
+## Differences from upstream
 
-Install:
+This project is based on [cyfdecyf/cow](https://github.com/cyfdecyf/cow) with major simplifications:
 
-- **OS X, Linux (x86, ARM):** Run the following command (also for update)
+| Change | Detail |
+|--------|--------|
+| **Removed** Shadowsocks parent | SOCKS5 only |
+| **Removed** COW encryption protocol | No more `cow://` protocol |
+| **Removed** SSH tunneling | No more `ssh://` proxy |
+| **Removed** HTTP parent proxy | SOCKS5 upstream only |
+| **Removed** load balancing | Simplified to backup failover |
+| **Added** SOCKS5 listener | `listen = socks5://` |
+| **Upgraded** Go 1.26 | From Go 1.4 |
 
-        curl -L git.io/cow | bash
+The routing decision engine (`sitestat.go`, `estimate_timeout.go`, `site_blocked.go`, `site_direct.go`) is fully preserved.
 
-  - All binaries are compiled on OS X, if ARM binary can't work, please download [Go ARM](https://storage.googleapis.com/golang/go1.6.2.linux-amd64.tar.gz) and install from source.
-- **Windows:** download from the [release page](https://github.com/cyfdecyf/cow/releases)
-- If you are familiar with Go, run `go get github.com/cyfdecyf/cow` to install from source.
+## Quickstart
 
-Modify configuration file `~/.cow/rc` (OS X or Linux) or `rc.txt` (Windows). A simple example with the most important options:
+### Build
 
-    # Line starting with # is comment and will be ignored
-    # Local proxy listen address
-    listen = http://127.0.0.1:7777
+```bash
+# Requires Go 1.23+
+go build ./...
 
-    # SOCKS5 parent proxy
-    proxy = socks5://127.0.0.1:1080
-    # HTTP parent proxy
-    proxy = http://127.0.0.1:8080
-    proxy = http://user:password@127.0.0.1:8080
-    # shadowsocks parent proxy
-    proxy = ss://aes-128-cfb:password@1.2.3.4:8388
-    # cow parent proxy
-    proxy = cow://aes-128-cfb:password@1.2.3.4:8388
+# Cross-compile for Windows
+GOOS=windows GOARCH=amd64 go build -o cow.exe ./...
+```
 
-See [detailed configuration example](doc/sample-config/rc-en) for other features.
+### Configuration
 
-The PAC file can be accessed at `http://<listen>/pac`, for the above example: `http://127.0.0.1:7777/pac`.
+Config file: `~/.cow/rc` (Unix) or `rc.txt` in the same directory as the binary (Windows).
 
-Command line options can override options in the configuration file For more details, see the output of `cow -h`
+```ini
+# HTTP proxy listener (set browser proxy to http://127.0.0.1:7777)
+listen = http://127.0.0.1:7777
 
-## Blocked and directly accessible sites list
+# SOCKS5 listener mode (for native SOCKS5 clients)
+# listen = socks5://127.0.0.1:1080
 
-In ideal situation, you don't need to specify which sites are blocked and which are not, but COW hasen't reached that goal. So you may need to manually specify this if COW made the wrong judgement.
+# SOCKS5 parent proxy
+proxy = socks5://127.0.0.1:1080
 
-- `<dir containing rc file>/blocked` for blocked sites
-- `<dir containing rc file>/direct` for directly accessible sites
-- One line for each domain
-  - `google.com` means `*.google.com`
-  - You can use domains like `google.com.hk`
+# Multiple proxies: tried in order, fails over to next automatically
+# proxy = socks5://192.168.1.100:1080
+```
 
-# Technical details
+### Run
 
-## Visited site recording
+```bash
+./cow &
+```
 
-COW records all visited hosts and visit count in `stat` (which is a json file) under the same directory with config file.
+PAC URL: `http://<listen address>/pac`
 
-- **For unknown site, first try direct access, use parent proxy upon failure. After 2 minutes, try direct access again**
-  - Builtin [common blocked site](site_blocked.go) in order to reduce time to discover blockage and the use parent proxy
-- Hosts will be put into PAC after a few times of successful direct visit
-- Hosts will use parent proxy if direct access failed for a few times
-  - To avoid mistakes, will try direct access with some probability
-- Host will be deleted if not visited for a few days
-- Hosts under builtin/manually specified blocked and direct domains will not appear in `stat`
+### Command line options
 
-## How does COW detect blocked sites
+```
+cow -h          show all options
+cow -debug      enable debug logging
+cow -rc <path>  specify config file path
+```
 
-Upon the following error, one domain is considered to be blocked
+## Configuration options
 
-  - Server connection reset
-  - Connection to server timeout
-  - Read from server timeout
+| Option | Description | Example |
+|--------|-------------|---------|
+| `listen` | Local listen address | `listen = http://127.0.0.1:7777` or `listen = socks5://127.0.0.1:1080` |
+| `proxy` | SOCKS5 parent proxy | `proxy = socks5://127.0.0.1:1080` |
+| `socksParent` | Same as above (legacy) | `socksParent = 127.0.0.1:1080` |
+| `alwaysProxy` | Always use parent proxy | `alwaysProxy = true` |
+| `httpUserPasswd` | Client auth | `httpUserPasswd = user:pass` |
+| `dialTimeout` | Dial timeout (seconds) | `dialTimeout = 5` |
+| `readTimeout` | Read timeout (seconds) | `readTimeout = 10` |
+| `logFile` | Log file path | `logFile = /var/log/cow.log` |
+| `detectSSLErr` | Detect SSL errors | `detectSSLErr = true` |
+| `estimateTarget` | Timeout estimation target | `estimateTarget = example.com` |
 
-COW will retry HTTP request upon these errors, But if there's some data sent back to the client, connection with the client will be dropped to signal error..
+## Manual blocked/direct sites
 
-Server connection reset is usually reliable in detecting blocked sites. But timeout is not. COW tries to estimate timeout value every 30 seconds, in order to avoid considering normal sites as blocked when network condition is bad. Revert to direct access after two minutes upon first blockage is also to avoid mistakes.
+Place `blocked` and `direct` files in the config directory. On Windows, use `blocked.txt` and `direct.txt`.
 
-If automatica timeout retry causes problem for you, try to change `readTimeout` and `dialTimeout` in configuration.
+One domain per line:
 
-# Limitations
+- `google.com` matches `*.google.com`
+- `com.hk`, `edu.cn` treated as second-level domains
+- `plus.google.com` exact match only
 
-- No caching, COW just passes traffic between clients and web servers
-  - For web browsing, browsers have their own cache
-- Blocked site detection is not always reliable
+## How it works
 
-# Acknowledgements
+1. Browser request arrives at COW
+2. COW checks the domain's visit statistics
+3. Known direct → connect directly to the target
+4. Known blocked → route through SOCKS5 parent proxy
+5. Unknown → try direct first, fall back to proxy and mark as temporarily blocked
+6. Enough direct successes → add to PAC
+7. Consistent blocking → always proxy (with occasional direct retry to detect unblocking)
 
-Refer to [README.md](README.md).
+COW treats the following as GFW interference: connection reset, connection timeout, read timeout.
+
+Blocked sites are retried directly every 2 minutes. Timeout thresholds are recalibrated every 30 seconds.
+
+## Tech stack
+
+- **Language**: Go 1.26
+- **Protocols**: HTTP Proxy, SOCKS5 (RFC 1928)
+- **Tests**: `go test ./...`
+
+## Limitations
+
+- No caching
+- No HTTP pipelining
+
+## Credits
+
+Based on [cow](https://github.com/cyfdecyf/cow) by [@cyfdecyf](https://github.com/cyfdecyf). Thanks to the original author and all contributors.
