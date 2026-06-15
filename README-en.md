@@ -26,7 +26,7 @@ This project is based on [cyfdecyf/cow](https://github.com/cyfdecyf/cow) with ma
 | **Removed** HTTP parent proxy | SOCKS5 upstream only |
 | **Removed** load balancing | Simplified to backup failover |
 | **Added** SOCKS5 listener | `listen = socks5://` |
-| **Upgraded** Go 1.26 | From Go 1.4 |
+| **Upgraded** Go 1.23+ | From Go 1.4 |
 
 The routing decision engine (`sitestat.go`, `estimate_timeout.go`, `site_blocked.go`, `site_direct.go`) is fully preserved.
 
@@ -117,7 +117,7 @@ Blocked sites are retried directly every 2 minutes. Timeout thresholds are recal
 
 ## Tech stack
 
-- **Language**: Go 1.26
+- **Language**: Go 1.23+
 - **Protocols**: HTTP Proxy, SOCKS5 (RFC 1928)
 - **Tests**: `go test ./...`
 

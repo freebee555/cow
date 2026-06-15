@@ -1,5 +1,7 @@
 module github.com/cyfdecyf/cow
 
-go 1.26.4
+go 1.23.0
 
-require golang.org/x/sys v0.45.0
+toolchain go1.24.2
+
+require golang.org/x/sys v0.35.0

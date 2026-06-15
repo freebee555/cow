@@ -26,7 +26,7 @@ COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网�
 | **移除** HTTP 父代理 | 仅 SOCKS5 上游 |
 | **移除** 负载均衡 | 简化为备份故障转移 |
 | **新增** SOCKS5 监听 | listen = socks5:// |
-| **升级** Go 1.26 | 从 Go 1.4 升级 |
+| **升级** Go 1.23+ | 从 Go 1.4 升级 |
 
 路由决策引擎（`sitestat.go`、`estimate_timeout.go`、`site_blocked.go`、`site_direct.go`）完整保留。
 
@@ -119,7 +119,7 @@ COW 将以下错误判定为 GFW 干扰：连接被重置、连接超时、读�
 
 ## 技术栈
 
-- **语言**: Go 1.26
+- **语言**: Go 1.23+
 - **协议**: HTTP Proxy、SOCKS5 (RFC 1928)
 - **测试**: `go test ./...`
 
