@@ -16,7 +16,7 @@ else # on travis
     RCDIR=./script/
 fi
 
-./cow -rc $RCDIR/debugrc -listen=cow://aes-128-cfb:foobar@$COW_ADDR &
+./cow -rc $RCDIR/debugrc -listen=socks5://$COW_ADDR &
 parent_pid=$!
 ./cow -rc ./script/httprc -listen=http://$PROXY_ADDR &
 cow_pid=$!

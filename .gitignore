@@ -3,3 +3,8 @@ cow-proxy
 bin
 .gocache
 .gomodcache
+dist/
+cow-new
+cow-new.exe
+cow.1
+*.test

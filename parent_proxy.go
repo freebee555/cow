@@ -51,7 +51,7 @@ func printParentProxy(parent []ParentWithFail) {
 		case *socksParent:
 			debug.Println("\tsocks parent: ", pc.server)
 		}
-}
+	}
 }
 
 type ParentWithFail struct {

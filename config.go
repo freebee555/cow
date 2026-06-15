@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	version               = "0.10.0"
+	version               = "0.11.0"
 	defaultListenAddr     = "127.0.0.1:7777"
 	defaultEstimateTarget = "example.com"
 )
@@ -31,9 +31,9 @@ var defaultTunnelAllowedPort = []string{
 }
 
 type Config struct {
-	RcFile      string          // config file
-	LogFile     string          // path for log file
-	AlwaysProxy bool            // whether we should alwyas use parent proxy
+	RcFile      string // config file
+	LogFile     string // path for log file
+	AlwaysProxy bool   // whether we should alwyas use parent proxy
 
 	TunnelAllowedPort map[string]bool // allowed ports to create tunnel
 
@@ -176,7 +176,7 @@ func (p proxyParser) ProxySocks5(val string) {
 	if err := checkServerAddr(val); err != nil {
 		Fatal("parent socks server", err)
 	}
-parentProxy.add(newSocksParent(val))
+	parentProxy.add(newSocksParent(val))
 }
 
 // listenParser provides functions to parse different types of listen addresses
@@ -312,8 +312,6 @@ func (p configParser) ParseSocksParent(val string) {
 	pp.ProxySocks5(val)
 	configNeedUpgrade = true
 }
-
-
 
 func (p configParser) ParseAlwaysProxy(val string) {
 	config.AlwaysProxy = parseBool(val, "alwaysProxy")

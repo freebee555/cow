@@ -2,7 +2,7 @@
 
 COW is a smart HTTP / SOCKS5 proxy server that automatically detects blocked websites and only routes them through a parent proxy.
 
-Current version: 0.10.0 (modernized)
+Current version: 0.11.0 (modernized)
 
 ## Features
 
@@ -84,9 +84,9 @@ cow -rc <path>  specify config file path
 | `proxy` | SOCKS5 parent proxy | `proxy = socks5://127.0.0.1:1080` |
 | `socksParent` | Same as above (legacy) | `socksParent = 127.0.0.1:1080` |
 | `alwaysProxy` | Always use parent proxy | `alwaysProxy = true` |
-| `httpUserPasswd` | Client auth | `httpUserPasswd = user:pass` |
-| `dialTimeout` | Dial timeout (seconds) | `dialTimeout = 5` |
-| `readTimeout` | Read timeout (seconds) | `readTimeout = 10` |
+| `userPasswd` | HTTP client auth | `userPasswd = user:pass` |
+| `dialTimeout` | Dial timeout | `dialTimeout = 5s` |
+| `readTimeout` | Read timeout | `readTimeout = 10s` |
 | `logFile` | Log file path | `logFile = /var/log/cow.log` |
 | `detectSSLErr` | Detect SSL errors | `detectSSLErr = true` |
 | `estimateTarget` | Timeout estimation target | `estimateTarget = example.com` |

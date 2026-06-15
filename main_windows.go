@@ -1,9 +1,9 @@
 package main
 
 import (
+	"golang.org/x/sys/windows"
 	"os"
 	"os/signal"
-	"golang.org/x/sys/windows"
 )
 
 func sigHandler() {

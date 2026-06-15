@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -115,287 +114,6 @@ var listenProxy []Proxy
 
 func addListenProxy(p Proxy) {
 	listenProxy = append(listenProxy, p)
-}
-
-type httpProxy struct {
-	addr      string // listen address, contains port
-	port      string // for use when generating PAC
-	addrInPAC string // proxy server address to use in PAC
-}
-
-func newHttpProxy(addr, addrInPAC string) *httpProxy {
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		panic("proxy addr" + err.Error())
-	}
-	return &httpProxy{addr, port, addrInPAC}
-}
-
-func (proxy *httpProxy) genConfig() string {
-	if proxy.addrInPAC != "" {
-		return fmt.Sprintf("listen = http://%s %s", proxy.addr, proxy.addrInPAC)
-	} else {
-		return fmt.Sprintf("listen = http://%s", proxy.addr)
-	}
-}
-
-func (proxy *httpProxy) Addr() string {
-	return proxy.addr
-}
-
-func (hp *httpProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
-	defer func() {
-		wg.Done()
-	}()
-	ln, err := net.Listen("tcp", hp.addr)
-	if err != nil {
-		fmt.Println("listen http failed:", err)
-		return
-	}
-	var exit bool
-	go func() {
-		<-quit
-		exit = true
-		ln.Close()
-	}()
-	host, _, _ := net.SplitHostPort(hp.addr)
-	var pacURL string
-	if host == "" || host == "0.0.0.0" {
-		pacURL = fmt.Sprintf("http://<hostip>:%s/pac", hp.port)
-	} else if hp.addrInPAC == "" {
-		pacURL = fmt.Sprintf("http://%s/pac", hp.addr)
-	} else {
-		pacURL = fmt.Sprintf("http://%s/pac", hp.addrInPAC)
-	}
-	info.Printf("COW %s listen http %s, PAC url %s\n", version, hp.addr, pacURL)
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil && !exit {
-			errl.Printf("http proxy(%s) accept %v\n", ln.Addr(), err)
-			if isErrTooManyOpenFd(err) {
-				connPool.CloseAll()
-			}
-			time.Sleep(time.Millisecond)
-			continue
-		}
-		if exit {
-			debug.Println("exiting the http listner")
-			break
-		}
-		c := newClientConn(conn, hp)
-		go c.serve()
-
-}
-}
-
-// SOCKS5 listen mode
-type socksProxy struct {
-	addr string
-}
-
-func newSocksProxy(addr string) *socksProxy {
-	return &socksProxy{addr}
-}
-
-func (sp *socksProxy) Addr() string {
-	return sp.addr
-}
-
-func (sp *socksProxy) genConfig() string {
-	return fmt.Sprintf("listen = socks5://%s", sp.addr)
-}
-
-func (sp *socksProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
-	defer wg.Done()
-	ln, err := net.Listen("tcp", sp.addr)
-	if err != nil {
-		fmt.Println("listen socks5 failed:", err)
-		return
-	}
-	var exit bool
-	go func() {
-		<-quit
-		exit = true
-		ln.Close()
-	}()
-	info.Printf("COW %s listen socks5 %s\n", version, sp.addr)
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil && !exit {
-			errl.Printf("socks5 proxy(%s) accept %v\n", ln.Addr(), err)
-			if isErrTooManyOpenFd(err) {
-				connPool.CloseAll()
-			}
-			time.Sleep(time.Millisecond)
-			continue
-		}
-		if exit {
-			debug.Println("exiting the socks5 listener")
-			break
-		}
-		if debug {
-			debug.Printf("socks5(%s) client connected\n", conn.RemoteAddr())
-		}
-		go handleSocksConnection(conn)
-	}
-}
-
-// handleSocksConnection performs SOCKS5 server-side handshake (RFC 1928),
-// routes the target through COW's decision engine, and relays data bidirectionally.
-func handleSocksConnection(clientConn net.Conn) {
-	defer clientConn.Close()
-
-	// Stage 1: Version/Method negotiation (client -> server)
-	// Read: [VER(1), NMETHODS(1), METHODS(NMETHODS)]
-	header := make([]byte, 2)
-	if _, err := io.ReadFull(clientConn, header); err != nil {
-		return
-	}
-	nMethods := int(header[1])
-	methods := make([]byte, nMethods)
-	if _, err := io.ReadFull(clientConn, methods); err != nil {
-		return
-	}
-	// Reply: [VER(0x05), METHOD(0x00 = no auth)]
-	if _, err := clientConn.Write([]byte{0x05, 0x00}); err != nil {
-		return
-	}
-
-	// Stage 2: Read CONNECT request
-	// Read first 4 bytes: [VER, CMD, RSV, ATYP]
-	req := make([]byte, 4)
-	if _, err := io.ReadFull(clientConn, req); err != nil {
-		return
-	}
-	// Only support CONNECT command
-	if req[1] != 0x01 {
-		sendSocksReply(clientConn, 0x07) // Command not supported
-		return
-	}
-
-	var hostPort string
-	switch req[3] { // ATYP
-	case 0x01: // IPv4
-		addr := make([]byte, 4+2) // 4 bytes IP + 2 bytes port
-		if _, err := io.ReadFull(clientConn, addr); err != nil {
-			return
-		}
-		ip := net.IP(addr[0:4])
-		port := binary.BigEndian.Uint16(addr[4:6])
-		hostPort = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
-
-	case 0x03: // Domain name
-		lenBuf := make([]byte, 1)
-		if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
-			return
-		}
-		domainLen := int(lenBuf[0])
-		domainAndPort := make([]byte, domainLen+2)
-		if _, err := io.ReadFull(clientConn, domainAndPort); err != nil {
-			return
-		}
-		host := string(domainAndPort[0:domainLen])
-		port := binary.BigEndian.Uint16(domainAndPort[domainLen:])
-		hostPort = net.JoinHostPort(host, fmt.Sprintf("%d", port))
-
-	case 0x04: // IPv6
-		addr := make([]byte, 16+2)
-		if _, err := io.ReadFull(clientConn, addr); err != nil {
-			return
-		}
-		ip := net.IP(addr[0:16])
-		port := binary.BigEndian.Uint16(addr[16:18])
-		hostPort = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
-
-	default:
-		sendSocksReply(clientConn, 0x08) // Address type not supported
-		return
-	}
-
-	if debug {
-		debug.Printf("socks5 connect request to %s\n", hostPort)
-	}
-
-// Stage 3: Route through COW's decision engine
-	var url URL
-	url.ParseHostPort(hostPort)
-
-	siteInfo := siteStat.GetVisitCnt(&url)
-	var srvconn net.Conn
-	var err error
-	isDirect := false
-
-	if config.AlwaysProxy {
-		if srvconn, err = parentProxy.connect(&url); err != nil {
-			repCode := socksErrToReply(err)
-			sendSocksReply(clientConn, repCode)
-			return
-		}
-	} else if siteInfo.AsBlocked() && !parentProxy.empty() {
-		if srvconn, err = parentProxy.connect(&url); err == nil {
-			// parent worked, site was blocked
-		} else if !siteInfo.AlwaysBlocked() && !siteInfo.AsTempBlocked() {
-			if srvconn, err = connectDirect(&url, siteInfo); err == nil {
-				isDirect = true
-			}
-		}
-	} else {
-		if srvconn, err = connectDirect(&url, siteInfo); err == nil {
-			isDirect = true
-		} else if !parentProxy.empty() && !siteInfo.AlwaysDirect() {
-			if srvconn, err = parentProxy.connect(&url); err == nil {
-				siteStat.TempBlocked(&url)
-			}
-		}
-	}
-
-	if err != nil {
-		repCode := socksErrToReply(err)
-		sendSocksReply(clientConn, repCode)
-		return
-	}
-	defer srvconn.Close()
-
-	// Record visit statistics for learning
-	if !config.AlwaysProxy {
-		if isDirect {
-			siteInfo.DirectVisit()
-		}
-	}
-
-	// Stage 4: Reply success to client
-	if _, err := clientConn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		return
-	}
-
-	// Stage 5: Bidirectional relay
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		io.Copy(srvconn, clientConn)
-	}()
-	go func() {
-		defer wg.Done()
-		io.Copy(clientConn, srvconn)
-	}()
-	wg.Wait()
-}
-
-func socksErrToReply(err error) byte {
-	if err == nil {
-		return 0x00
-	}
-	if ne, ok := err.(net.Error); ok && ne.Timeout() {
-		return 0x03 // Network unreachable
-	}
-	return 0x01 // General failure
-}
-
-func sendSocksReply(conn net.Conn, rep byte) {
-	conn.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 }
 
 func newClientConn(cli net.Conn, proxy Proxy) *clientConn {
@@ -870,127 +588,13 @@ func (c *clientConn) getServerConn(r *Request) (*serverConn, error) {
 	return c.createServerConn(r, siteInfo)
 }
 
-func connectDirect2(url *URL, siteInfo *VisitCnt, recursive bool) (net.Conn, error) {
-	var c net.Conn
-	var err error
-	if siteInfo.AlwaysDirect() {
-		c, err = net.Dial("tcp", url.HostPort)
-	} else {
-		to := dialTimeout
-		if siteInfo.OnceBlocked() && to >= defaultDialTimeout {
-			// If once blocked, decrease timeout to switch to parent proxy faster.
-			to = minDialTimeout
-		} else if siteInfo.AsDirect() {
-			// If usually can be accessed directly, increase timeout to avoid
-			// problems when network condition is bad.
-			to = maxTimeout
-		}
-		c, err = net.DialTimeout("tcp", url.HostPort, to)
-	}
-	if err != nil {
-		debug.Printf("error direct connect to: %s %v\n", url.HostPort, err)
-		if isErrTooManyOpenFd(err) && !recursive {
-			return connectDirect2(url, siteInfo, true)
-		}
-		return nil, err
-	}
-	// debug.Println("directly connected to", url.HostPort)
-	return directConn{c}, nil
-}
-
-func connectDirect(url *URL, siteInfo *VisitCnt) (net.Conn, error) {
-	return connectDirect2(url, siteInfo, false)
-}
-
-func isErrTimeout(err error) bool {
-	if ne, ok := err.(net.Error); ok {
-		return ne.Timeout()
-	}
-	return false
-}
-
-func isHttpErrCode(err error) bool {
-	if config.HttpErrorCode <= 0 {
-		return false
-	}
-	if err == CustomHttpErr {
-		return true
-	}
-	return false
-}
-
-func maybeBlocked(err error) bool {
-	if parentProxy.empty() {
-		return false
-	}
-	return isErrTimeout(err) || isErrConnReset(err) || isHttpErrCode(err)
-}
-
 // Connect to requested server according to whether it's visit count.
 // If direct connection fails, try parent proxies.
 func (c *clientConn) connect(r *Request, siteInfo *VisitCnt) (srvconn net.Conn, err error) {
-	var errMsg string
-	if config.AlwaysProxy {
-		if srvconn, err = parentProxy.connect(r.URL); err == nil {
-			return
-		}
-		errMsg = genErrMsg(r, nil, "Parent proxy connection failed, always use parent proxy.")
-		goto fail
+	if srvconn, err = routeConnect(r.URL, siteInfo); err == nil {
+		return
 	}
-	if siteInfo.AsBlocked() && !parentProxy.empty() {
-		// In case of connection error to socks server, fallback to direct connection
-		if srvconn, err = parentProxy.connect(r.URL); err == nil {
-			return
-		}
-		if siteInfo.AlwaysBlocked() {
-			errMsg = genErrMsg(r, nil, "Parent proxy connection failed, always blocked site.")
-			goto fail
-		}
-		if siteInfo.AsTempBlocked() {
-			errMsg = genErrMsg(r, nil, "Parent proxy connection failed, temporarily blocked site.")
-			goto fail
-		}
-		if srvconn, err = connectDirect(r.URL, siteInfo); err == nil {
-			return
-		}
-		errMsg = genErrMsg(r, nil, "Parent proxy and direct connection failed, maybe blocked site.")
-	} else {
-		// In case of error on direction connection, try parent server
-		if srvconn, err = connectDirect(r.URL, siteInfo); err == nil {
-			return
-		}
-		if parentProxy.empty() {
-			errMsg = genErrMsg(r, nil, "Direct connection failed, no parent proxy.")
-			goto fail
-		}
-		if siteInfo.AlwaysDirect() {
-			errMsg = genErrMsg(r, nil, "Direct connection failed, always direct site.")
-			goto fail
-		}
-		// net.Dial does two things: DNS lookup and TCP connection.
-		// GFW may cause failure here: make it time out or reset connection.
-		// debug.Printf("type of err %T %v\n", err, err)
-
-		// RST during TCP handshake is valid and would return as connection
-		// refused error. My observation is that GFW does not use RST to stop
-		// TCP handshake.
-		// To simplify things and avoid error in my observation, always try
-		// parent proxy in case of Dial error.
-		var socksErr error
-		if srvconn, socksErr = parentProxy.connect(r.URL); socksErr == nil {
-			c.handleBlockedRequest(r, err)
-			if debug {
-				debug.Printf("cli(%s) direct connection failed, use parent proxy for %v\n",
-					c.RemoteAddr(), r)
-			}
-			return srvconn, nil
-		}
-		errMsg = genErrMsg(r, nil,
-			"Direct and parent proxy connection failed, maybe blocked site.")
-	}
-
-fail:
-	sendErrorPage(c, "504 Connection failed", err.Error(), errMsg)
+	sendErrorPage(c, "504 Connection failed", err.Error(), genRouteErrMsg(r, siteInfo))
 	return nil, errPageSent
 }
 
@@ -1106,6 +710,7 @@ func (sv *serverConn) mayBeClosed() bool {
 // Use smaller buffer for connection method as the buffer will be hold for a
 // very long time.
 const connectBufSize = 4096
+const relayVisitThreshold = 8192
 
 // Hold at most 2M memory for connection buffer. This can support 256
 // concurrent connect method.
@@ -1128,7 +733,6 @@ func copyServer2Client(sv *serverConn, c *clientConn, r *Request) (err error) {
 	*/
 
 	total := 0
-	const directThreshold = 8192
 	readTimeoutSet := false
 	for {
 		// debug.Println("srv->cli")
@@ -1160,7 +764,7 @@ func copyServer2Client(sv *serverConn, c *clientConn, r *Request) (err error) {
 		// set state to rsRecvBody to indicate the request has partial response sent to client
 		r.state = rsRecvBody
 		sv.state = svSendRecvResponse
-		if total > directThreshold {
+		if total > relayVisitThreshold {
 			sv.updateVisit()
 		}
 	}

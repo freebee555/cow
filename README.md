@@ -2,7 +2,7 @@
 
 COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网站，仅对需要翻墙的网站使用二级代理。
 
-当前版本：0.10.0  (modernized)
+当前版本：0.11.0  (modernized)
 
 ## 功能
 
@@ -84,9 +84,9 @@ cow -rc /path/to/rc  指定配置文件路径
 | `proxy` | SOCKS5 二级代理 | `proxy = socks5://127.0.0.1:1080` |
 | `socksParent` | 同上，兼容旧配置 | `socksParent = 127.0.0.1:1080` |
 | `alwaysProxy` | 始终使用二级代理 | `alwaysProxy = true` |
-| `httpUserPasswd` | 客户端认证 | `httpUserPasswd = user:pass` |
-| `dialTimeout` | 连接超时（秒） | `dialTimeout = 5` |
-| `readTimeout` | 读取超时（秒） | `readTimeout = 10` |
+| `userPasswd` | HTTP 客户端认证 | `userPasswd = user:pass` |
+| `dialTimeout` | 连接超时 | `dialTimeout = 5s` |
+| `readTimeout` | 读取超时 | `readTimeout = 10s` |
 | `logFile` | 日志文件路径 | `logFile = /var/log/cow.log` |
 | `detectSSLErr` | 检测 SSL 错误 | `detectSSLErr = true` |
 | `estimateTarget` | 超时估算目标 | `estimateTarget = example.com` |
