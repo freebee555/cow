@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -33,6 +34,17 @@ func TestDateMarshal(t *testing.T) {
 }
 
 func TestSiteStatLoadStore(t *testing.T) {
+	origParent := parentProxy
+	const stfile = "testdata/stat"
+	defer func() {
+		parentProxy = origParent
+		os.Remove(stfile)
+		os.Remove(stfile + ".bak")
+	}()
+	parentProxy = &backupParentPool{
+		parent: []ParentWithFail{{ParentProxy: newSocksParent("127.0.0.1:1080")}},
+	}
+
 	ss := newSiteStat()
 	ss.load("testdata/nosuchfile") // load buildin and user specified list
 	if len(ss.GetDirectList()) == 0 {
@@ -61,7 +73,6 @@ func TestSiteStatLoadStore(t *testing.T) {
 	gvcnt := ss.GetVisitCnt(gurl)
 	gvcnt.Direct = 100
 
-	const stfile = "testdata/stat"
 	if err := ss.store(stfile); err != nil {
 		t.Fatal("store error:", err)
 	}
@@ -116,6 +127,12 @@ func TestSiteStatLoadStore(t *testing.T) {
 }
 
 func TestSiteStatVisitCnt(t *testing.T) {
+	origParent := parentProxy
+	defer func() { parentProxy = origParent }()
+	parentProxy = &backupParentPool{
+		parent: []ParentWithFail{{ParentProxy: newSocksParent("127.0.0.1:1080")}},
+	}
+
 	ss := newSiteStat()
 
 	g1, _ := ParseRequestURI("www.gtemp.com")
@@ -185,6 +202,12 @@ func TestSiteStatVisitCnt(t *testing.T) {
 }
 
 func TestSiteStatGetVisitCnt(t *testing.T) {
+	origParent := parentProxy
+	defer func() { parentProxy = origParent }()
+	parentProxy = &backupParentPool{
+		parent: []ParentWithFail{{ParentProxy: newSocksParent("127.0.0.1:1080")}},
+	}
+
 	ss := newSiteStat()
 
 	g, _ := ParseRequestURI("gtemp.com")
@@ -258,4 +281,48 @@ func TestSiteStatGetVisitCnt(t *testing.T) {
 	if !si.OnceBlocked() {
 		t.Errorf("%s has one blocked visit, should has once blocked\n", g1.Host)
 	}
+}
+
+func TestSiteStatConcurrent(t *testing.T) {
+	origParent := parentProxy
+	origConfig := config
+	defer func() {
+		parentProxy = origParent
+		config = origConfig
+	}()
+
+	parentProxy = &backupParentPool{
+		parent: []ParentWithFail{{ParentProxy: newSocksParent("127.0.0.1:1080")}},
+	}
+	tmpDir := t.TempDir()
+	config.dir = tmpDir
+	statPath := tmpDir + "/stat"
+
+	ss := newSiteStat()
+	u1, _ := ParseRequestURI("http://a.example.com/")
+	u2, _ := ParseRequestURI("http://b.example.com/")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				vc1 := ss.GetVisitCnt(u1)
+				vc1.DirectVisit()
+				_ = vc1.AsDirect()
+				vc2 := ss.GetVisitCnt(u2)
+				if j%3 == 0 {
+					ss.TempBlocked(u2)
+				}
+				vc2.BlockedVisit()
+				_ = vc2.AsBlocked()
+				_ = ss.GetDirectList()
+				if id == 0 && j%5 == 0 {
+					_ = ss.store(statPath)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

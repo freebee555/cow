@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,43 +17,90 @@ const defaultDialTimeout = 5 * time.Second
 const defaultReadTimeout = 5 * time.Second
 const maxTimeout = 15 * time.Second
 
-var dialTimeout = defaultDialTimeout
-var readTimeout = defaultReadTimeout
+var (
+	dialTimeoutNs   atomic.Int64
+	readTimeoutNs   atomic.Int64
+	estimateFailCnt atomic.Int32
+)
+
+func init() {
+	dialTimeoutNs.Store(int64(defaultDialTimeout))
+	readTimeoutNs.Store(int64(defaultReadTimeout))
+}
+
+func getDialTimeout() time.Duration {
+	return time.Duration(dialTimeoutNs.Load())
+}
+
+func setDialTimeout(d time.Duration) {
+	dialTimeoutNs.Store(int64(d))
+}
+
+func getReadTimeout() time.Duration {
+	return time.Duration(readTimeoutNs.Load())
+}
+
+func setReadTimeout(d time.Duration) {
+	readTimeoutNs.Store(int64(d))
+}
+
+func parseEstimateTarget(target string) (host, reqPath string) {
+	if idx := strings.IndexByte(target, '/'); idx != -1 {
+		return target[:idx], target[idx:]
+	}
+	return target, "/"
+}
+
+func buildEstimateReq(target string) []byte {
+	host, reqPath := parseEstimateTarget(target)
+	const estimateReq = "GET %s HTTP/1.1\r\n" +
+		"Host: %s\r\n" +
+		"User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10.8; rv:11.0) Gecko/20100101 Firefox/11.0\r\n" +
+		"Accept: */*\r\n" +
+		"Accept-Language: en-us,en;q=0.5\r\n" +
+		"Accept-Encoding: gzip, deflate\r\n" +
+		"Connection: close\r\n\r\n"
+	return []byte(fmt.Sprintf(estimateReq, reqPath, host))
+}
 
 // estimateTimeout tries to fetch a url and adjust timeout value according to
 // how much time is spent on connect and fetch. This avoids incorrectly
 // considering non-blocked sites as blocked when network connection is bad.
-func estimateTimeout(host string, payload []byte) {
-	//debug.Println("estimating timeout")
+func estimateTimeout(target string, payload []byte) {
 	buf := connectBufPool.Get().([]byte)
 	defer connectBufPool.Put(buf)
+
+	host, _ := parseEstimateTarget(target)
+	addr := host
+	if _, _, err := net.SplitHostPort(host); err != nil {
+		addr = net.JoinHostPort(host, "80")
+	}
+
 	var est time.Duration
 	start := time.Now()
-	c, err := net.Dial("tcp", host+":80")
+	c, err := net.DialTimeout("tcp", addr, maxTimeout)
 	if err != nil {
 		errl.Printf("estimateTimeout: can't connect to %s: %v, network has problem?\n",
-			host, err)
+			target, err)
 		goto onErr
 	}
 	defer c.Close()
 
+	c.SetDeadline(time.Now().Add(maxTimeout))
+
 	est = time.Since(start) * 5
-	// debug.Println("estimated dialTimeout:", est)
 	if est > maxTimeout {
 		est = maxTimeout
 	}
 	if est > config.DialTimeout {
-		dialTimeout = est
-		debug.Println("new dial timeout:", dialTimeout)
-	} else if dialTimeout != config.DialTimeout {
-		dialTimeout = config.DialTimeout
-		debug.Println("new dial timeout:", dialTimeout)
+		setDialTimeout(est)
+		debug.Println("new dial timeout:", est)
+	} else if getDialTimeout() != config.DialTimeout {
+		setDialTimeout(config.DialTimeout)
+		debug.Println("new dial timeout:", config.DialTimeout)
 	}
 
 	start = time.Now()
-	// include time spent on sending request, reading all content to make it a
-	// little longer
-
 	if _, err = c.Write(payload); err != nil {
 		errl.Println("estimateTimeout: error sending request:", err)
 		goto onErr
@@ -61,49 +110,59 @@ func estimateTimeout(host string, payload []byte) {
 	}
 	if err != io.EOF {
 		errl.Printf("estimateTimeout: error getting %s: %v, network has problem?\n",
-			host, err)
+			target, err)
 		goto onErr
 	}
 	est = time.Since(start) * 10
-	// debug.Println("estimated read timeout:", est)
 	if est > maxTimeout {
 		est = maxTimeout
 	}
-	if est > time.Duration(config.ReadTimeout) {
-		readTimeout = est
-		debug.Println("new read timeout:", readTimeout)
-	} else if readTimeout != config.ReadTimeout {
-		readTimeout = config.ReadTimeout
-		debug.Println("new read timeout:", readTimeout)
+	if est > config.ReadTimeout {
+		setReadTimeout(est)
+		debug.Println("new read timeout:", est)
+	} else if getReadTimeout() != config.ReadTimeout {
+		setReadTimeout(config.ReadTimeout)
+		debug.Println("new read timeout:", config.ReadTimeout)
+	}
+
+	if estimateFailCnt.Swap(0) >= 2 {
+		resetNetworkState()
 	}
 	return
 onErr:
-	dialTimeout += 2 * time.Second
-	readTimeout += 2 * time.Second
+	estimateFailCnt.Add(1)
+	nd := getDialTimeout() + 2*time.Second
+	if nd > maxTimeout {
+		nd = maxTimeout
+	}
+	setDialTimeout(nd)
+
+	nr := getReadTimeout() + 2*time.Second
+	if nr > maxTimeout {
+		nr = maxTimeout
+	}
+	setReadTimeout(nr)
 }
 
 func runEstimateTimeout() {
-	const estimateReq = "GET / HTTP/1.1\r\n" +
-		"Host: %s\r\n" +
-		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.8; rv:11.0) Gecko/20100101 Firefox/11.0\r\n" +
-		"Accept: */*\r\n" +
-		"Accept-Language: en-us,en;q=0.5\r\n" +
-		"Accept-Encoding: gzip, deflate\r\n" +
-		"Connection: close\r\n\r\n"
+	setReadTimeout(config.ReadTimeout)
+	setDialTimeout(config.DialTimeout)
 
-	readTimeout = config.ReadTimeout
-	dialTimeout = config.DialTimeout
-
-	payload := []byte(fmt.Sprintf(estimateReq, config.EstimateTarget))
+	payload := buildEstimateReq(config.EstimateTarget)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
 
 	for {
 		estimateTimeout(config.EstimateTarget, payload)
-		time.Sleep(time.Minute)
+		select {
+		case <-ticker.C:
+		case <-quit:
+			return
+		}
 	}
 }
 
-// Guess network status based on doing HTTP request to estimateSite
+// Guess network status based on consecutive probe failures to estimateTarget.
 func networkBad() bool {
-	return (readTimeout != config.ReadTimeout) ||
-		(dialTimeout != config.DialTimeout)
+	return estimateFailCnt.Load() >= 2
 }

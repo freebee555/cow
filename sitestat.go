@@ -1,16 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
-
-	"bufio"
 )
 
 // VisitCnt and SiteStat are used to track how many times a site is visited.
@@ -20,8 +20,8 @@ import (
 const (
 	directDelta  = 5
 	blockedDelta = 5
-	maxCnt       = 100 // no protect to update visit cnt, smaller value is unlikely to overflow
-	userCnt      = -1  // this represents user specified host or domain
+	maxCnt       = 100
+	userCnt      = -1 // this represents user specified host or domain
 )
 
 type siteVisitMethod int
@@ -47,9 +47,8 @@ func (d *Date) UnmarshalJSON(input []byte) error {
 	return err
 }
 
-// COW don't need very accurate visit count, so update to visit count value is
-// not protected.
 type VisitCnt struct {
+	mu        sync.RWMutex
 	Direct    vcntint   `json:"direct"`
 	Blocked   vcntint   `json:"block"`
 	Recent    Date      `json:"recent"`
@@ -58,41 +57,95 @@ type VisitCnt struct {
 }
 
 func newVisitCnt(direct, blocked vcntint) *VisitCnt {
-	return &VisitCnt{direct, blocked, Date(time.Now()), true, zeroTime}
+	return &VisitCnt{
+		Direct:   direct,
+		Blocked:  blocked,
+		Recent:   Date(time.Now()),
+		rUpdated: true,
+	}
 }
 
 func newVisitCntWithTime(direct, blocked vcntint, t time.Time) *VisitCnt {
-	return &VisitCnt{direct, blocked, Date(t), true, zeroTime}
+	return &VisitCnt{
+		Direct:   direct,
+		Blocked:  blocked,
+		Recent:   Date(t),
+		rUpdated: true,
+	}
+}
+
+func (vc *VisitCnt) isUserSpecifiedLocked() bool {
+	return vc.Blocked == userCnt || vc.Direct == userCnt
 }
 
 func (vc *VisitCnt) userSpecified() bool {
-	return vc.Blocked == userCnt || vc.Direct == userCnt
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return vc.isUserSpecifiedLocked()
 }
 
 const siteStaleThreshold = 10 * 24 * time.Hour
 
-func (vc *VisitCnt) isStale() bool {
+func (vc *VisitCnt) isStaleLocked() bool {
 	return time.Since(time.Time(vc.Recent)) > siteStaleThreshold
+}
+
+func (vc *VisitCnt) isStale() bool {
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return vc.isStaleLocked()
 }
 
 // shouldNotSave returns true if the a VisitCnt is not visited for a long time
 // (several days) or is specified by user.
 func (vc *VisitCnt) shouldNotSave() bool {
-	return vc.userSpecified() || vc.isStale() || (vc.Blocked == 0 && vc.Direct == 0)
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return vc.isUserSpecifiedLocked() || vc.isStaleLocked() || (vc.Blocked == 0 && vc.Direct == 0)
+}
+
+func (vc *VisitCnt) snapshot() *VisitCnt {
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return &VisitCnt{
+		Direct:    vc.Direct,
+		Blocked:   vc.Blocked,
+		Recent:    vc.Recent,
+		rUpdated:  vc.rUpdated,
+		blockedOn: vc.blockedOn,
+	}
 }
 
 const tmpBlockedTimeout = 2 * time.Minute
 
-func (vc *VisitCnt) AsTempBlocked() bool {
+func (vc *VisitCnt) asTempBlockedLocked() bool {
 	return time.Since(vc.blockedOn) < tmpBlockedTimeout
 }
 
+func (vc *VisitCnt) AsTempBlocked() bool {
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return vc.asTempBlockedLocked()
+}
+
 func (vc *VisitCnt) AsDirect() bool {
-	return (vc.Blocked == 0) || (vc.Direct-vc.Blocked >= directDelta) || vc.AlwaysDirect()
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return (vc.Blocked == 0) || (vc.Direct-vc.Blocked >= directDelta) || (vc.Direct == userCnt)
+}
+
+// IsConfirmedDirect reports whether the site is user-marked direct or has
+// accumulated enough clean direct visits to skip staggered parent-proxy racing.
+func (vc *VisitCnt) IsConfirmedDirect() bool {
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return vc.Direct == userCnt || (vc.Blocked == 0 && vc.Direct >= directDelta)
 }
 
 func (vc *VisitCnt) AsBlocked() bool {
-	if vc.Blocked == userCnt || vc.AsTempBlocked() {
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	if vc.Blocked == userCnt || vc.asTempBlockedLocked() {
 		return true
 	}
 	// add some randomness to fix mistake
@@ -101,64 +154,70 @@ func (vc *VisitCnt) AsBlocked() bool {
 }
 
 func (vc *VisitCnt) AlwaysDirect() bool {
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
 	return vc.Direct == userCnt
 }
 
 func (vc *VisitCnt) AlwaysBlocked() bool {
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
 	return vc.Blocked == userCnt
 }
 
 func (vc *VisitCnt) OnceBlocked() bool {
-	return vc.Blocked > 0 || vc.AlwaysBlocked() || vc.AsTempBlocked()
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+	return vc.Blocked > 0 || vc.Blocked == userCnt || vc.asTempBlockedLocked()
 }
 
 func (vc *VisitCnt) tempBlocked() {
+	vc.mu.Lock()
 	vc.blockedOn = time.Now()
+	vc.mu.Unlock()
 }
 
-// time.Time is composed of 3 fields, so need lock to protect update. As
-// update of last visit is not frequent (at most once for each domain), use a
-// global lock to avoid associating a lock to each VisitCnt.
-var visitLock sync.Mutex
-
-// visit updates visit cnt
-func (vc *VisitCnt) visit(inc *vcntint) {
+// visitLocked updates visit cnt; caller must hold vc.mu.Lock().
+func (vc *VisitCnt) visitLocked(inc *vcntint) {
 	if *inc < maxCnt {
 		*inc++
 	}
-	// Because of concurrent update, possible for *inc to overflow and become
-	// negative, but very unlikely.
 	if *inc > maxCnt || *inc < 0 {
 		*inc = maxCnt
 	}
 
 	if !vc.rUpdated {
 		vc.rUpdated = true
-		visitLock.Lock()
 		vc.Recent = Date(time.Now())
-		visitLock.Unlock()
 	}
 }
 
 func (vc *VisitCnt) DirectVisit() {
-	if networkBad() || vc.userSpecified() {
+	if networkBad() {
 		return
 	}
-	// one successful direct visit probably means the site is not actually
-	// blocked
-	vc.visit(&vc.Direct)
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	if vc.isUserSpecifiedLocked() {
+		return
+	}
+	// one successful direct visit probably means the site is not actually blocked
+	vc.visitLocked(&vc.Direct)
 	vc.Blocked = 0
 }
 
 func (vc *VisitCnt) BlockedVisit() {
-	if networkBad() || vc.userSpecified() {
+	if networkBad() {
+		return
+	}
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	if vc.isUserSpecifiedLocked() {
 		return
 	}
 	// When a site changes from direct to blocked by GFW, COW should learn
-	// this quickly and remove it from the PAC ASAP. So change direct to 0
-	// once there's a single blocked visit, this ensures the site is removed
-	// upon the next PAC update.
-	vc.visit(&vc.Blocked)
+	// this quickly and remove it from the PAC ASAP.
+	vc.visitLocked(&vc.Blocked)
 	vc.Direct = 0
 }
 
@@ -182,46 +241,46 @@ func newSiteStat() *SiteStat {
 
 func (ss *SiteStat) get(s string) *VisitCnt {
 	ss.vcLock.RLock()
-	Vcnt, ok := ss.Vcnt[s]
+	vcnt, ok := ss.Vcnt[s]
 	ss.vcLock.RUnlock()
 	if ok {
-		return Vcnt
+		return vcnt
 	}
 	return nil
 }
 
-func (ss *SiteStat) create(s string) (vcnt *VisitCnt) {
-	vcnt = newVisitCnt(0, 0)
+func (ss *SiteStat) create(s string) *VisitCnt {
 	ss.vcLock.Lock()
+	defer ss.vcLock.Unlock()
+	if existing, ok := ss.Vcnt[s]; ok {
+		return existing
+	}
+	vcnt := newVisitCnt(0, 0)
 	ss.Vcnt[s] = vcnt
-	ss.vcLock.Unlock()
-	return
+	return vcnt
 }
 
-// Caller should guarantee that always direct url does not attempt
-// blocked visit.
 func (ss *SiteStat) TempBlocked(url *URL) {
 	debug.Printf("%s temp blocked\n", url.Host)
 
 	vcnt := ss.get(url.Host)
 	if vcnt == nil {
-		panic("TempBlocked should always get existing visitCnt")
+		vcnt = ss.GetVisitCnt(url)
+	}
+	if vcnt.AlwaysDirect() {
+		return
 	}
 	vcnt.tempBlocked()
 
-	// Mistakenly consider a partial blocked domain as direct will make that
-	// domain into PAC and never have a chance to correct the error.
-	// Once using blocked visit, a host is considered to maybe blocked even if
-	// it's block visit count decrease to 0. As hasBlockedHost is not saved,
-	// upon next start up of COW, the information will reflect the current
-	// status of that host.
-	ss.hbhLock.RLock()
-	t := ss.hasBlockedHost[url.Domain]
-	ss.hbhLock.RUnlock()
-	if !t {
-		ss.hbhLock.Lock()
-		ss.hasBlockedHost[url.Domain] = true
-		ss.hbhLock.Unlock()
+	if url.Domain != "" {
+		ss.hbhLock.RLock()
+		t := ss.hasBlockedHost[url.Domain]
+		ss.hbhLock.RUnlock()
+		if !t {
+			ss.hbhLock.Lock()
+			ss.hasBlockedHost[url.Domain] = true
+			ss.hbhLock.Unlock()
+		}
 	}
 }
 
@@ -239,8 +298,6 @@ func (ss *SiteStat) GetVisitCnt(url *URL) (vcnt *VisitCnt) {
 	}
 	if len(url.Domain) != len(url.Host) {
 		if dmcnt := ss.get(url.Domain); dmcnt != nil && dmcnt.userSpecified() {
-			// if the domain is not specified by user, should create a new host
-			// visitCnt
 			return dmcnt
 		}
 	}
@@ -249,30 +306,30 @@ func (ss *SiteStat) GetVisitCnt(url *URL) (vcnt *VisitCnt) {
 
 func (ss *SiteStat) store(statPath string) (err error) {
 	now := time.Now()
-	var savedSS *SiteStat
+	savedSS := newSiteStat()
+
+	ss.vcLock.Lock()
 	if ss.Update == Date(zeroTime) {
-		ss.Update = Date(time.Now())
+		ss.Update = Date(now)
 	}
-	if time.Since(time.Time(ss.Update)) > siteStaleThreshold {
-		// Not updated for a long time, don't drop any record
-		savedSS = ss
-		// Changing update time too fast will also drop useful record
-		savedSS.Update = Date(time.Time(ss.Update).Add(siteStaleThreshold / 2))
-		if time.Time(savedSS.Update).After(now) {
-			savedSS.Update = Date(now)
+	keepStale := time.Since(time.Time(ss.Update)) > siteStaleThreshold
+	if keepStale {
+		nextUpdate := time.Time(ss.Update).Add(siteStaleThreshold / 2)
+		if nextUpdate.After(now) {
+			nextUpdate = now
 		}
+		ss.Update = Date(nextUpdate)
+		savedSS.Update = ss.Update
 	} else {
-		savedSS = newSiteStat()
 		savedSS.Update = Date(now)
-		ss.vcLock.RLock()
-		for site, vcnt := range ss.Vcnt {
-			if vcnt.shouldNotSave() {
-				continue
-			}
-			savedSS.Vcnt[site] = vcnt
-		}
-		ss.vcLock.RUnlock()
 	}
+	for site, vcnt := range ss.Vcnt {
+		if !keepStale && vcnt.shouldNotSave() {
+			continue
+		}
+		savedSS.Vcnt[site] = vcnt.snapshot()
+	}
+	ss.vcLock.Unlock()
 
 	b, err := json.MarshalIndent(savedSS, "", "\t")
 	if err != nil {
@@ -281,26 +338,27 @@ func (ss *SiteStat) store(statPath string) (err error) {
 	}
 
 	// Store stat into temp file first and then rename.
-	// Ensures atomic update to stat file to avoid file damage.
-
-	// Create tmp file inside config firectory to avoid cross FS rename.
-	f, err := os.CreateTemp(config.dir, "stat")
+	// Create tmp file inside statPath's directory to avoid cross-FS rename.
+	f, err := os.CreateTemp(filepath.Dir(statPath), "stat")
 	if err != nil {
 		errl.Println("create tmp file to store stat", err)
 		return
 	}
+	tmpName := f.Name()
 	if _, err = f.Write(b); err != nil {
 		errl.Println("Error writing stat file:", err)
 		f.Close()
+		os.Remove(tmpName)
 		return
 	}
 	f.Close()
 
-	// Windows don't allow rename to existing file.
+	// Windows doesn't allow rename over existing file.
 	os.Remove(statPath + ".bak")
 	os.Rename(statPath, statPath+".bak")
-	if err = os.Rename(f.Name(), statPath); err != nil {
+	if err = os.Rename(tmpName, statPath); err != nil {
 		errl.Println("rename new stat file", err)
+		os.Remove(tmpName)
 		return
 	}
 	return
@@ -326,13 +384,10 @@ func (ss *SiteStat) loadUserList() {
 	}
 }
 
-// Filter sites covered by user specified domains, also filter out stale
-// sites.
+// Filter sites covered by user specified domains, also filter out stale sites.
 func (ss *SiteStat) filterSites() {
-	// It's not safe to remove element while iterating over a map.
 	var removeSites []string
 
-	// find what to remove first
 	ss.vcLock.RLock()
 	for site, vcnt := range ss.Vcnt {
 		if vcnt.userSpecified() {
@@ -342,18 +397,18 @@ func (ss *SiteStat) filterSites() {
 			removeSites = append(removeSites, site)
 			continue
 		}
-		var dmcnt *VisitCnt
 		domain := host2Domain(site)
 		if domain != site {
-			dmcnt = ss.get(domain)
-		}
-		if dmcnt != nil && dmcnt.userSpecified() {
-			removeSites = append(removeSites, site)
+			if dmcnt, ok := ss.Vcnt[domain]; ok && dmcnt.userSpecified() {
+				removeSites = append(removeSites, site)
+			}
 		}
 	}
 	ss.vcLock.RUnlock()
 
-	// do remove
+	if len(removeSites) == 0 {
+		return
+	}
 	ss.vcLock.Lock()
 	for _, site := range removeSites {
 		delete(ss.Vcnt, site)
@@ -363,15 +418,21 @@ func (ss *SiteStat) filterSites() {
 
 func (ss *SiteStat) load(file string) (err error) {
 	defer func() {
+		ss.vcLock.Lock()
 		// load builtin list first, so user list can override builtin
 		ss.loadBuiltinList()
 		ss.loadUserList()
+		ss.vcLock.Unlock()
 		ss.filterSites()
+		ss.vcLock.RLock()
+		ss.hbhLock.Lock()
 		for host, vcnt := range ss.Vcnt {
 			if vcnt.OnceBlocked() {
 				ss.hasBlockedHost[host2Domain(host)] = true
 			}
 		}
+		ss.hbhLock.Unlock()
+		ss.vcLock.RUnlock()
 	}()
 	if file == "" {
 		return
@@ -382,8 +443,8 @@ func (ss *SiteStat) load(file string) (err error) {
 		}
 		return
 	}
-	var f *os.File
-	if f, err = os.Open(file); err != nil {
+	f, err := os.Open(file)
+	if err != nil {
 		errl.Printf("Error opening site stat %s: %v\n", file, err)
 		return
 	}
@@ -402,8 +463,8 @@ func (ss *SiteStat) load(file string) (err error) {
 
 func (ss *SiteStat) GetDirectList() []string {
 	lst := make([]string, 0)
-	// anyway to do more fine grained locking?
 	ss.vcLock.RLock()
+	ss.hbhLock.RLock()
 	for site, vc := range ss.Vcnt {
 		if ss.hasBlockedHost[host2Domain(site)] {
 			continue
@@ -412,8 +473,36 @@ func (ss *SiteStat) GetDirectList() []string {
 			lst = append(lst, site)
 		}
 	}
+	ss.hbhLock.RUnlock()
 	ss.vcLock.RUnlock()
 	return lst
+}
+
+// ReloadUserLists reloads builtin and user direct/blocked lists while
+// preserving dynamically learned visit counts for non-user sites.
+func (ss *SiteStat) ReloadUserLists() {
+	ss.vcLock.Lock()
+	for site, vc := range ss.Vcnt {
+		if vc.userSpecified() {
+			delete(ss.Vcnt, site)
+		}
+	}
+	ss.loadBuiltinList()
+	ss.loadUserList()
+	ss.vcLock.Unlock()
+
+	ss.filterSites()
+
+	ss.vcLock.RLock()
+	ss.hbhLock.Lock()
+	ss.hasBlockedHost = make(map[string]bool)
+	for host, vcnt := range ss.Vcnt {
+		if vcnt.OnceBlocked() {
+			ss.hasBlockedHost[host2Domain(host)] = true
+		}
+	}
+	ss.hbhLock.Unlock()
+	ss.vcLock.RUnlock()
 }
 
 var siteStat = newSiteStat()
@@ -421,11 +510,8 @@ var siteStat = newSiteStat()
 func initSiteStat() {
 	err := siteStat.load(config.StatFile)
 	if err != nil {
-		// Simply try to load the stat.back, create a new object to avoid error
-		// in default site list.
 		siteStat = newSiteStat()
 		err = siteStat.load(config.StatFile + ".bak")
-		// After all its not critical , simply re-create a stat object if anything is not ok
 		if err != nil {
 			siteStat = newSiteStat()
 			siteStat.load("") // load default site list
@@ -435,9 +521,15 @@ func initSiteStat() {
 	// Dump site stat while running, so we don't always need to close cow to
 	// get updated stat.
 	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
 		for {
-			time.Sleep(5 * time.Minute)
-			storeSiteStat(siteStatCont)
+			select {
+			case <-ticker.C:
+				storeSiteStat(siteStatCont)
+			case <-quit:
+				return
+			}
 		}
 	}()
 }

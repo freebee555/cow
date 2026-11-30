@@ -109,3 +109,94 @@ func TestParseHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestParseRequestURIEdgeCases(t *testing.T) {
+	if _, err := ParseRequestURI(""); err == nil {
+		t.Error("expected error for empty URI")
+	}
+	u, err := ParseRequestURI("http://[2001:4860:4860::8888]/test")
+	if err != nil {
+		t.Fatalf("unexpected error parsing IPv6 URI: %v", err)
+	}
+	if u.Host != "2001:4860:4860::8888" || u.Port != "80" || u.Domain != "2001:4860:4860::8888" {
+		t.Errorf("unexpected IPv6 URL parse result: %+v", u)
+	}
+}
+
+func TestParseRequestSmugglingAndInvalidHeaders(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"CL+TE", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"},
+		{"conflicting CL", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n"},
+		{"negative CL", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: -1\r\n\r\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := &clientConn{
+				bufRd: getBufioReader(strings.NewReader(tc.raw)),
+			}
+			// use dummy conn for deadline calls via net.Pipe
+			srv, cli := makeDummyPipeConn()
+			defer srv.Close()
+			defer cli.Close()
+			cc.Conn = srv
+			cc.bufRd = getBufioReader(strings.NewReader(tc.raw))
+			defer putBufioReader(cc.bufRd)
+
+			var r Request
+			defer r.releaseBuf()
+			if err := parseRequest(cc, &r); err == nil {
+				t.Errorf("%s: expected error, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestParseResponseMalformedStatus(t *testing.T) {
+	cases := []string{
+		"HTTP/2 200 OK\r\n\r\n",
+		"BAD 200\r\n\r\n",
+		"HTTP/1.9 200 OK\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+	}
+	u, _ := ParseRequestURI("http://example.com/")
+	r := &Request{Method: "GET", URL: u}
+	for _, raw := range cases {
+		srv, cli := makeDummyPipeConn()
+		sv := &serverConn{
+			Conn:     srv,
+			bufRd:    getBufioReader(strings.NewReader(raw)),
+			siteInfo: alwaysDirectVisitCnt,
+		}
+		var rp Response
+		err := parseResponse(sv, r, &rp)
+		rp.releaseBuf()
+		putBufioReader(sv.bufRd)
+		srv.Close()
+		cli.Close()
+		if err == nil {
+			t.Errorf("expected error for %q", raw)
+		}
+	}
+}
+
+func TestSendErrorPageXSS(t *testing.T) {
+	var buf bytes.Buffer
+	u, _ := ParseRequestURI("http://example.com/<script>alert(1)</script>")
+	r := &Request{Method: "GET", URL: u}
+	msg := genErrMsg(r, nil, "<b>bad</b>")
+	sendErrorPage(&buf, statusBadReq, "Bad <script>", msg)
+	out := buf.String()
+	if strings.Contains(out, "<script>alert(1)</script>") || strings.Contains(out, "<script>") {
+		t.Fatalf("XSS payload was not escaped in error page: %s", out)
+	}
+}
+
+func TestEstimateReqFormat(t *testing.T) {
+	req := string(buildEstimateReq("example.com"))
+	if !strings.Contains(req, "\r\nUser-Agent: Mozilla/5.0") {
+		t.Errorf("estimate request missing valid User-Agent header: %q", req)
+	}
+}

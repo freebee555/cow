@@ -1,20 +1,21 @@
 #!/bin/bash
 
-version=0.9.8
+version=0.11.0
 
-arch=`uname -m`
+arch=$(uname -m)
 case $arch in
-    "x86_64")
+    "x86_64" | "amd64")
         arch="64"
+        ;;
+    "arm64" | "aarch64")
+        arch="-arm64"
         ;;
     "i386" | "i586" | "i486" | "i686")
         arch="32"
         ;;
     "armv5tel" | "armv6l" | "armv7l")
-        features=`cat /proc/cpuinfo | grep Features`
+        features=$(cat /proc/cpuinfo | grep Features)
         if [[ ! "$features" =~ "vfp" ]]; then
-            #arm without vfp must use GOARM=5 binary
-            #see https://github.com/golang/go/wiki/GoArm
             arch="-armv5tel"
         else
             arch="-$arch"
@@ -25,7 +26,7 @@ case $arch in
         ;;
 esac
 
-os=`uname -s`
+os=$(uname -s)
 case $os in
     "Darwin")
         os="mac"
@@ -40,36 +41,33 @@ esac
 
 exit_on_fail() {
     if [ $? != 0 ]; then
-        echo $1
+        echo "$1"
         exit 1
     fi
 }
 
 while true; do
-    # Get install directory from environment variable.
     if [[ -n $COW_INSTALLDIR && -d $COW_INSTALLDIR ]]; then
         install_dir=$COW_INSTALLDIR
         break
     fi
 
-    # Get installation directory from user
     echo -n "Install cow binary to which directory (absolute path, defaults to current dir): "
     read install_dir </dev/tty
-    if [ -z $install_dir ]; then
+    if [ -z "$install_dir" ]; then
         echo "No installation directory given, assuming current directory"
-        install_dir=`pwd`
+        install_dir=$(pwd)
         break
     fi
-    if [ ! -d $install_dir ]; then
+    if [ ! -d "$install_dir" ]; then
         echo "Directory $install_dir does not exists"
     else
         break
     fi
 done
 
-# Ask OS X user whehter to start COW upon login
 start_on_login="n"
-if [ $os == "mac" ]; then
+if [ "$os" == "mac" ]; then
     while true; do
         echo -n "Start COW upon login? (If yes, download a plist file to ~/Library/LaunchAgents) [Y/n] "
         read start_on_login </dev/tty
@@ -86,57 +84,52 @@ if [ $os == "mac" ]; then
     done
 fi
 
-# Download COW binary
 bin=cow-$os$arch-$version
-tmpdir=`mktemp -d /tmp/cow.XXXXXX`
+tmpdir=$(mktemp -d /tmp/cow.XXXXXX)
 tmpbin=$tmpdir/cow
-binary_url="https://github.com/cyfdecyf/cow/releases/download/$version/$bin.gz"
+binary_url="https://github.com/freebee555/cow/releases/download/$version/$bin.gz"
 echo "Downloading cow binary $binary_url to $tmpbin.gz"
-curl -L "$binary_url" -o $tmpbin.gz || \
+curl -L "$binary_url" -o "$tmpbin.gz" || \
     exit_on_fail "Downloading cow binary failed"
-gunzip $tmpbin.gz || exit_on_fail "gunzip $tmpbin.gz failed"
-chmod +x $tmpbin ||
+gunzip "$tmpbin.gz" || exit_on_fail "gunzip $tmpbin.gz failed"
+chmod +x "$tmpbin" ||
     exit_on_fail "Can't chmod for $tmpbin"
 
-# Download sample config file if no configuration directory present
-doc_base="https://raw.github.com/cyfdecyf/cow/$version/doc"
+doc_base="https://raw.githubusercontent.com/freebee555/cow/modernized/doc"
 config_dir="$HOME/.cow"
 is_update=true
-if [ ! -e $config_dir ]; then
+if [ ! -e "$config_dir" ]; then
     is_update=false
     sample_config_base="${doc_base}/sample-config"
     echo "Downloading sample config file to $config_dir"
-    mkdir -p $config_dir || exit_on_fail "Can't create $config_dir directory"
+    mkdir -p "$config_dir" || exit_on_fail "Can't create $config_dir directory"
     for f in rc; do
         echo "Downloading $sample_config_base/$f to $config_dir/$f"
-        curl -L "$sample_config_base/$f" -o $config_dir/$f || \
+        curl -L "$sample_config_base/$f" -o "$config_dir/$f" || \
             exit_on_fail "Downloading sample config file $f failed"
     done
 fi
 
-# Download startup plist file
-if [ $start_on_login == "y" ]; then
+if [ "$start_on_login" == "y" ]; then
     la_dir="$HOME/Library/LaunchAgents"
     plist="info.chenyufei.cow.plist"
     plist_url="$doc_base/osx/$plist"
-    mkdir -p $la_dir && exit_on_fail "Can't create directory $la_dir"
+    mkdir -p "$la_dir" || exit_on_fail "Can't create directory $la_dir"
     echo "Downloading $plist_url to $la_dir/$plist"
     curl -L "$plist_url" | \
-        sed -e "s,COWBINARY,$install_dir/cow," > $la_dir/$plist || \
+        sed -e "s,COWBINARY,$install_dir/cow," > "$la_dir/$plist" || \
         exit_on_fail "Download startup plist file to $la_dir failed"
 fi
 
-# Move binary to install directory
 echo "Move $tmpbin to $install_dir (will run sudo if no write permission to install directory)"
-if [ -w $install_dir ]; then
-    mv $tmpbin $install_dir
+if [ -w "$install_dir" ]; then
+    mv "$tmpbin" "$install_dir"
 else
-    sudo mv $tmpbin $install_dir
+    sudo mv "$tmpbin" "$install_dir"
 fi
 exit_on_fail "Failed to move $tmpbin to $install_dir"
-rmdir $tmpdir
+rmdir "$tmpdir"
 
-# Done
 echo
 if $is_update; then
     echo "Update finished."
@@ -145,4 +138,3 @@ else
     echo "Please edit $config_dir/rc according to your own settings."
     echo 'After that, execute "cow &" to start cow and run in background.'
 fi
-

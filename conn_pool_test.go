@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -53,4 +55,32 @@ func TestConnPool(t *testing.T) {
 				td.hostPort, sv.hostPort)
 		}
 	}
+}
+
+func TestConnPoolConcurrent(t *testing.T) {
+	cp := &ConnPool{idleConn: map[string]chan *serverConn{}}
+	closeOn := time.Now().Add(10 * time.Second)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				c1, c2 := net.Pipe()
+				c2.Close()
+				sv := &serverConn{
+					Conn:        c1,
+					hostPort:    "example.com:80",
+					willCloseOn: closeOn,
+				}
+				cp.Put(sv)
+				if got := cp.Get("example.com:80", true); got != nil {
+					got.Close()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	cp.CloseAll()
 }

@@ -21,21 +21,28 @@ func initStat() {
 }
 
 func incCliCnt() int32 {
-	atomic.AddInt32(&status.cliCnt, 1)
-	return status.cliCnt
+	return atomic.AddInt32(&status.cliCnt, 1)
 }
 
 func decCliCnt() int32 {
-	atomic.AddInt32(&status.cliCnt, -1)
-	return status.cliCnt
+	return atomic.AddInt32(&status.cliCnt, -1)
 }
 
 func addSrvConnCnt(srv string, delta int) int {
 	status.srvConnCntMutex.Lock()
+	defer status.srvConnCntMutex.Unlock()
+	if status.srvConnCnt == nil {
+		status.srvConnCnt = make(map[string]int)
+	}
 	status.srvConnCnt[srv] += delta
 	cnt := status.srvConnCnt[srv]
-	status.srvConnCntMutex.Unlock()
-	return int(cnt)
+	if cnt <= 0 {
+		delete(status.srvConnCnt, srv)
+		if cnt < 0 {
+			return 0
+		}
+	}
+	return cnt
 }
 
 func incSrvConnCnt(srv string) int {

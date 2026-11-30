@@ -3,13 +3,19 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 )
@@ -36,7 +42,7 @@ type netAddr struct {
 type authUser struct {
 	// user name is the key to auth.user, no need to store here
 	passwd string
-	ha1    string // used in request digest, initialized ondemand
+	ha1    string // used in request digest, initialized on addUserPasswd
 	port   uint16 // 0 means any port
 }
 
@@ -47,9 +53,24 @@ var auth struct {
 
 	allowedClient []netAddr
 
-	authed *TimeoutSet // cache authenticated users based on ip
+	authed *TimeoutSet // cache authenticated users based on ip|port
 
 	template *template.Template
+}
+
+var (
+	nonceSecret     []byte
+	nonceSecretOnce sync.Once
+)
+
+func getNonceSecret() []byte {
+	nonceSecretOnce.Do(func() {
+		nonceSecret = make([]byte, 32)
+		if _, err := rand.Read(nonceSecret); err != nil {
+			panic("failed to generate nonce secret: " + err.Error())
+		}
+	})
+	return nonceSecret
 }
 
 func (au *authUser) initHA1(user string) {
@@ -86,34 +107,30 @@ func parseUserPasswd(userPasswd string) (user string, au *authUser, err error) {
 
 func parseAllowedClient(val string) {
 	if val == "" {
+		auth.allowedClient = nil
 		return
 	}
 	arr := strings.Split(val, ",")
 	auth.allowedClient = make([]netAddr, len(arr))
 	for i, v := range arr {
 		s := strings.TrimSpace(v)
-		ipAndMask := strings.Split(s, "/")
-		if len(ipAndMask) > 2 {
-			Fatal("allowedClient syntax error: client should be the form ip/nbitmask")
-		}
-		ip := net.ParseIP(ipAndMask[0])
-		if ip == nil {
-			Fatalf("allowedClient syntax error %s: ip address not valid\n", s)
-		}
-		var mask net.IPMask
-		if len(ipAndMask) == 2 {
-			nbit, err := strconv.Atoi(ipAndMask[1])
+		if strings.Contains(s, "/") {
+			_, ipNet, err := net.ParseCIDR(s)
 			if err != nil {
 				Fatalf("allowedClient syntax error %s: %v\n", s, err)
 			}
-			if nbit > 32 {
-				Fatal("allowedClient error: mask number should <= 32")
-			}
-			mask = NewNbitIPv4Mask(nbit)
-		} else {
-			mask = NewNbitIPv4Mask(32)
+			auth.allowedClient[i] = netAddr{ip: ipNet.IP, mask: ipNet.Mask}
+			continue
 		}
-		auth.allowedClient[i] = netAddr{ip.Mask(mask), mask}
+		ip := net.ParseIP(s)
+		if ip == nil {
+			Fatalf("allowedClient syntax error %s: ip address not valid\n", s)
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			auth.allowedClient[i] = netAddr{ip: ip4, mask: net.CIDRMask(32, 32)}
+		} else {
+			auth.allowedClient[i] = netAddr{ip: ip.To16(), mask: net.CIDRMask(128, 128)}
+		}
 	}
 }
 
@@ -122,13 +139,14 @@ func addUserPasswd(val string) {
 		return
 	}
 	user, au, err := parseUserPasswd(val)
-	debug.Println("user:", user, "port:", au.port)
 	if err != nil {
 		Fatal(err)
 	}
+	debug.Println("user:", user, "port:", au.port)
 	if _, ok := auth.user[user]; ok {
 		Fatal("duplicate user:", user)
 	}
+	au.initHA1(user)
 	auth.user[user] = au
 }
 
@@ -138,15 +156,15 @@ func loadUserPasswdFile(file string) {
 	}
 	f, err := os.Open(file)
 	if err != nil {
-		Fatal("error opening user passwd fle:", err)
+		Fatal("error opening user passwd file:", err)
 	}
+	defer f.Close()
 
 	r := bufio.NewReader(f)
 	s := bufio.NewScanner(r)
 	for s.Scan() {
-		addUserPasswd(s.Text())
+		addUserPasswd(strings.TrimSpace(s.Text()))
 	}
-	f.Close()
 }
 
 func initAuth() {
@@ -158,13 +176,14 @@ func initAuth() {
 		return
 	}
 
+	getNonceSecret()
 	auth.user = make(map[string]*authUser)
 
 	addUserPasswd(config.UserPasswd)
 	loadUserPasswdFile(config.UserPasswdFile)
 	parseAllowedClient(config.AllowedClient)
 
-	auth.authed = NewTimeoutSet(time.Duration(config.AuthTimeout) * time.Hour)
+	auth.authed = NewTimeoutSet(config.AuthTimeout)
 
 	rawTemplate := "HTTP/1.1 407 Proxy Authentication Required\r\n" +
 		"Proxy-Authenticate: Digest realm=\"" + authRealm + "\", nonce=\"{{.Nonce}}\", qop=\"auth\"\r\n" +
@@ -177,11 +196,19 @@ func initAuth() {
 	}
 }
 
-// Return err = nil if authentication succeed. nonce would be not empty if
-// authentication is needed, and should be passed back on subsequent call.
+func authCacheKey(clientIP string, localAddr net.Addr) string {
+	var localPort string
+	if localAddr != nil {
+		_, localPort, _ = net.SplitHostPort(localAddr.String())
+	}
+	return clientIP + "|" + localPort
+}
+
+// Return err = nil if authentication succeed.
 func Authenticate(conn *clientConn, r *Request) (err error) {
 	clientIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-	if auth.authed.has(clientIP) {
+	cacheKey := authCacheKey(clientIP, conn.LocalAddr())
+	if auth.authed.has(cacheKey) {
 		debug.Printf("%s has already authed\n", clientIP)
 		return
 	}
@@ -190,7 +217,7 @@ func Authenticate(conn *clientConn, r *Request) (err error) {
 	}
 	err = authUserPasswd(conn, r)
 	if err == nil {
-		auth.authed.add(clientIP)
+		auth.authed.add(cacheKey)
 	}
 	return
 }
@@ -200,11 +227,12 @@ func Authenticate(conn *clientConn, r *Request) (err error) {
 func authIP(clientIP string) bool {
 	ip := net.ParseIP(clientIP)
 	if ip == nil {
-		panic("authIP should always get IP address")
+		return false
 	}
 
 	for _, na := range auth.allowedClient {
-		if ip.Mask(na.mask).Equal(na.ip) {
+		ipNet := net.IPNet{IP: na.ip, Mask: na.mask}
+		if ipNet.Contains(ip) {
 			debug.Printf("client ip %s allowed\n", clientIP)
 			return true
 		}
@@ -213,9 +241,44 @@ func authIP(clientIP string) bool {
 }
 
 func genNonce() string {
-	buf := new(bytes.Buffer)
-	fmt.Fprintf(buf, "%x", time.Now().Unix())
-	return buf.String()
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		panic("failed to read random bytes for nonce: " + err.Error())
+	}
+	payload := fmt.Sprintf("%x-%x", time.Now().Unix(), rnd)
+	mac := hmac.New(sha256.New, getNonceSecret())
+	mac.Write([]byte(payload))
+	sum := mac.Sum(nil)
+	return fmt.Sprintf("%s-%x", payload, sum[:16])
+}
+
+func verifyNonce(nonce string) error {
+	parts := strings.Split(nonce, "-")
+	if len(parts) != 3 {
+		return errors.New("auth: malformed nonce")
+	}
+	nonceTimeUnix, err := strconv.ParseInt(parts[0], 16, 64)
+	if err != nil {
+		return fmt.Errorf("auth: nonce timestamp: %w", err)
+	}
+	gotSig, err := hex.DecodeString(parts[2])
+	if err != nil || len(gotSig) != 16 {
+		return errors.New("auth: invalid nonce signature")
+	}
+	payload := parts[0] + "-" + parts[1]
+	mac := hmac.New(sha256.New, getNonceSecret())
+	mac.Write([]byte(payload))
+	wantSig := mac.Sum(nil)[:16]
+	if !hmac.Equal(gotSig, wantSig) {
+		return errAuthRequired
+	}
+	now := time.Now()
+	nonceTime := time.Unix(nonceTimeUnix, 0)
+	// Reject future nonces (with small clock skew tolerance) or expired nonces.
+	if nonceTime.After(now.Add(5*time.Second)) || now.Sub(nonceTime) > time.Minute {
+		return errAuthRequired
+	}
+	return nil
 }
 
 func calcRequestDigest(kv map[string]string, ha1, method string) string {
@@ -249,25 +312,36 @@ func checkProxyAuthorization(conn *clientConn, r *Request) error {
 	return errors.New("auth: method " + arr[0] + " unsupported, must use digest")
 }
 
-func authPort(conn *clientConn, user string, au *authUser) error {
+func authPort(localAddr, remoteAddr net.Addr, user string, au *authUser) error {
 	if au.port == 0 {
 		return nil
 	}
-	_, portStr, _ := net.SplitHostPort(conn.LocalAddr().String())
-	port, _ := strconv.Atoi(portStr)
-	if uint16(port) != au.port {
-		errl.Printf("cli(%s) auth: user %s port not match\n", conn.RemoteAddr(), user)
+	if localAddr == nil {
+		return errAuthRequired
+	}
+	_, portStr, _ := net.SplitHostPort(localAddr.String())
+	port, err := strconv.Atoi(portStr)
+	if err != nil || uint16(port) != au.port {
+		errl.Printf("cli(%v) auth: user %s port not match\n", remoteAddr, user)
 		return errAuthRequired
 	}
 	return nil
 }
 
+func authUserPasswdRaw(user, passwd string, localAddr, remoteAddr net.Addr) bool {
+	au, ok := auth.user[user]
+	if !ok || subtle.ConstantTimeCompare([]byte(au.passwd), []byte(passwd)) != 1 {
+		return false
+	}
+	return authPort(localAddr, remoteAddr, user, au) == nil
+}
+
 func authBasic(conn *clientConn, userPasswd string) error {
-	b64, err := base64.StdEncoding.DecodeString(userPasswd)
+	b64, err := base64.StdEncoding.DecodeString(strings.TrimSpace(userPasswd))
 	if err != nil {
 		return errors.New("auth:" + err.Error())
 	}
-	arr := strings.Split(string(b64), ":")
+	arr := strings.SplitN(string(b64), ":", 2)
 	if len(arr) != 2 {
 		return errors.New("auth: malformed basic auth user:passwd")
 	}
@@ -275,10 +349,10 @@ func authBasic(conn *clientConn, userPasswd string) error {
 	passwd := arr[1]
 
 	au, ok := auth.user[user]
-	if !ok || au.passwd != passwd {
+	if !ok || subtle.ConstantTimeCompare([]byte(au.passwd), []byte(passwd)) != 1 {
 		return errAuthRequired
 	}
-	return authPort(conn, user, au)
+	return authPort(conn.LocalAddr(), conn.RemoteAddr(), user, au)
 }
 
 func authDigest(conn *clientConn, r *Request, keyVal string) error {
@@ -286,14 +360,8 @@ func authDigest(conn *clientConn, r *Request, keyVal string) error {
 	if len(authHeader) == 0 {
 		return errors.New("auth: empty authorization list")
 	}
-	nonceTime, err := strconv.ParseInt(authHeader["nonce"], 16, 64)
-	if err != nil {
-		return fmt.Errorf("auth: nonce: %w", err)
-	}
-	// If nonce time too early, reject. iOS will create a new connection to do
-	// authentication.
-	if time.Since(time.Unix(nonceTime, 0)) > time.Minute {
-		return errAuthRequired
+	if err := verifyNonce(authHeader["nonce"]); err != nil {
+		return err
 	}
 
 	user := authHeader["username"]
@@ -303,7 +371,7 @@ func authDigest(conn *clientConn, r *Request, keyVal string) error {
 		return errAuthRequired
 	}
 
-	if err = authPort(conn, user, au); err != nil {
+	if err := authPort(conn.LocalAddr(), conn.RemoteAddr(), user, au); err != nil {
 		return err
 	}
 	if authHeader["qop"] != "auth" {
@@ -316,7 +384,7 @@ func authDigest(conn *clientConn, r *Request, keyVal string) error {
 
 	au.initHA1(user)
 	digest := calcRequestDigest(authHeader, au.ha1, r.Method)
-	if response != digest {
+	if subtle.ConstantTimeCompare([]byte(response), []byte(digest)) != 1 {
 		errl.Printf("cli(%s) auth: digest not match, maybe password wrong", conn.RemoteAddr())
 		return errAuthRequired
 	}

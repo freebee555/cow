@@ -7,12 +7,12 @@ COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网�
 ## 功能
 
 - **HTTP 监听模式** — 作为标准 HTTP 代理，浏览器设置代理即可使用，支持 PAC 自动配置
-- **SOCKS5 监听模式** — 原生 SOCKS5 服务器，支持任意 SOCKS5 客户端（curl、ssh、浏览器扩展等）
-- **SOCKS5 二级代理** — 仅支持 SOCKS5 作为上游代理，支持多个地址（故障自动切换）
+- **SOCKS5 监听模式** — 原生 SOCKS5 服务器，支持任意 SOCKS5 客户端（curl、ssh、浏览器扩展等），支持认证、端口限制与连接后封锁重试
+- **SOCKS5 二级代理** — 仅支持 SOCKS5 作为上游代理（可选用户名密码认证），支持多个地址（故障自动切换）
 - **智能路由决策** — 自动学习哪些网站被墙，直连和代理动态切换，无需手动维护名单
 - **PAC 自动生成** — 直连成功的域名自动加入 PAC，浏览器可绕过 COW 直连加速
 - **内置域名列表** — 内置国内常见直连网站（社交、视频、银行、购物等）
-- **客户端认证** — 支持用户名/密码认证
+- **客户端认证** — 支持 IPv4/IPv6 CIDR 白名单与用户名/密码认证（HTTP 与 SOCKS5 均支持）
 
 ## 与上游 COW 的区别
 
@@ -47,14 +47,18 @@ GOOS=windows GOARCH=amd64 go build -o cow.exe ./...
 Unix 系统配置文件为 `~/.cow/rc`，Windows 为 COW 所在目录的 `rc.txt`。
 
 ```ini
+# 本地混合代理（单端口同时支持 HTTP / SOCKS5 / PAC）
+# listen = mixed://127.0.0.1:7777
+
 # 本地 HTTP 代理（浏览器代理设置为 http://127.0.0.1:7777）
 listen = http://127.0.0.1:7777
 
 # 本地 SOCKS5 代理（支持原生 SOCKS5 客户端）
 # listen = socks5://127.0.0.1:1080
 
-# SOCKS5 二级代理（b）
+# SOCKS5 二级代理（支持可选 user:pass@ 前缀）
 proxy = socks5://127.0.0.1:1080
+# proxy = socks5://user:pass@127.0.0.1:1080
 
 # 可配置多个二级代理，按顺序使用，失败自动切换下一个
 # proxy = socks5://192.168.1.100:1080
@@ -80,20 +84,23 @@ cow -rc /path/to/rc  指定配置文件路径
 
 | 配置项 | 说明 | 示例 |
 |--------|------|------|
-| `listen` | 本地监听地址 | `listen = http://127.0.0.1:7777` 或 `listen = socks5://127.0.0.1:1080` |
-| `proxy` | SOCKS5 二级代理 | `proxy = socks5://127.0.0.1:1080` |
+| `listen` | 本地监听地址 | `listen = mixed://127.0.0.1:7777`、`http://...` 或 `socks5://...` |
+| `proxy` | SOCKS5 二级代理 | `proxy = socks5://127.0.0.1:1080` 或 `proxy = socks5://user:pass@host:port` |
 | `socksParent` | 同上，兼容旧配置 | `socksParent = 127.0.0.1:1080` |
 | `alwaysProxy` | 始终使用二级代理 | `alwaysProxy = true` |
-| `userPasswd` | HTTP 客户端认证 | `userPasswd = user:pass` |
+| `userPasswd` | 客户端认证（HTTP 与 SOCKS5） | `userPasswd = user:pass` |
+| `allowedClient` | 允许免认证的客户端 IP/CIDR | `allowedClient = 127.0.0.1, 192.168.1.0/24, ::1` |
+| `tunnelAllowedPort` | 隧道允许的目标端口 | `tunnelAllowedPort = 80, 443` |
 | `dialTimeout` | 连接超时 | `dialTimeout = 5s` |
 | `readTimeout` | 读取超时 | `readTimeout = 10s` |
+| `raceDelay` | 错峰竞速延迟（`0` 关闭） | `raceDelay = 500ms` |
 | `logFile` | 日志文件路径 | `logFile = /var/log/cow.log` |
 | `detectSSLErr` | 检测 SSL 错误 | `detectSSLErr = true` |
-| `estimateTarget` | 超时估算目标 | `estimateTarget = example.com` |
+| `estimateTarget` | 超时估算目标 | `estimateTarget = connect.rom.miui.com/generate_204` |
 
 ## 手动指定被墙和直连网站
 
-配置文件所在目录下的 `blocked` 和 `direct` 文件中可以手动指定网站。
+配置文件所在目录下的 `blocked` 和 `direct` 文件中可以手动指定网站（支持每 5 秒自动热重载及 Unix `SIGHUP` 信号立即重载）。
 
 Windows 下文件名为 `blocked.txt` 和 `direct.txt`。
 
@@ -115,7 +122,7 @@ Windows 下文件名为 `blocked.txt` 和 `direct.txt`。
 
 COW 将以下错误判定为 GFW 干扰：连接被重置、连接超时、读取超时。
 
-默认每 2 分钟对被墙域名重新尝试直连，每 30 秒动态校准超时阈值。
+默认每 2 分钟对被墙域名重新尝试直连，每 1 分钟动态校准超时阈值。
 
 ## 技术栈
 

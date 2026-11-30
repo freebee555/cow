@@ -1,7 +1,5 @@
-module github.com/cyfdecyf/cow
+module github.com/freebee555/cow
 
 go 1.23.0
-
-toolchain go1.24.2
 
 require golang.org/x/sys v0.35.0

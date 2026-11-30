@@ -1,8 +1,12 @@
 package main
 
 import (
+	"html/template"
 	"net"
+	"time"
 )
+
+var directDialer = connectDirect
 
 func connectDirect2(url *URL, siteInfo *VisitCnt, recursive bool) (net.Conn, error) {
 	var c net.Conn
@@ -10,7 +14,7 @@ func connectDirect2(url *URL, siteInfo *VisitCnt, recursive bool) (net.Conn, err
 	if siteInfo.AlwaysDirect() {
 		c, err = net.Dial("tcp", url.HostPort)
 	} else {
-		to := dialTimeout
+		to := getDialTimeout()
 		if siteInfo.OnceBlocked() && to >= defaultDialTimeout {
 			// If once blocked, decrease timeout to switch to parent proxy faster.
 			to = minDialTimeout
@@ -59,6 +63,82 @@ func maybeBlocked(err error) bool {
 	return isErrTimeout(err) || isErrConnReset(err) || isHttpErrCode(err)
 }
 
+type raceResult struct {
+	conn net.Conn
+	err  error
+}
+
+// raceConnect dials direct first, and if direct hasn't succeeded within
+// RaceDelay, launches a parallel parent proxy dial and returns the winner.
+func raceConnect(url *URL, siteInfo *VisitCnt) (net.Conn, error) {
+	delay := config.RaceDelay
+	if siteInfo.OnceBlocked() && delay > 250*time.Millisecond {
+		delay /= 2
+	}
+
+	directCh := make(chan raceResult, 1)
+	go func() {
+		c, err := directDialer(url, siteInfo)
+		directCh <- raceResult{conn: c, err: err}
+	}()
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case res := <-directCh:
+		if res.err == nil {
+			return res.conn, nil
+		}
+		if pconn, perr := parentProxy.connect(url); perr == nil {
+			siteStat.TempBlocked(url)
+			return pconn, nil
+		}
+		return nil, res.err
+	case <-timer.C:
+	}
+
+	parentCh := make(chan raceResult, 1)
+	go func() {
+		c, err := parentProxy.connect(url)
+		parentCh <- raceResult{conn: c, err: err}
+	}()
+
+	select {
+	case res := <-directCh:
+		if res.err == nil {
+			go func() {
+				if pres := <-parentCh; pres.err == nil && pres.conn != nil {
+					pres.conn.Close()
+				}
+			}()
+			return res.conn, nil
+		}
+		pres := <-parentCh
+		if pres.err == nil {
+			siteStat.TempBlocked(url)
+			return pres.conn, nil
+		}
+		return nil, res.err
+	case pres := <-parentCh:
+		if pres.err == nil {
+			go func() {
+				if dres := <-directCh; dres.err == nil && dres.conn != nil {
+					dres.conn.Close()
+				} else if dres.err != nil {
+					siteStat.TempBlocked(url)
+				}
+			}()
+			return pres.conn, nil
+		}
+		dres := <-directCh
+		if dres.err == nil {
+			return dres.conn, nil
+		}
+		return nil, dres.err
+	}
+}
+
 func routeConnect(url *URL, siteInfo *VisitCnt) (srvconn net.Conn, err error) {
 	if config.AlwaysProxy {
 		return parentProxy.connect(url)
@@ -71,14 +151,19 @@ func routeConnect(url *URL, siteInfo *VisitCnt) (srvconn net.Conn, err error) {
 		if siteInfo.AlwaysBlocked() || siteInfo.AsTempBlocked() {
 			return nil, err
 		}
-		return connectDirect(url, siteInfo)
+		return directDialer(url, siteInfo)
 	}
 
-	if srvconn, err = connectDirect(url, siteInfo); err == nil {
-		return
-	}
 	if parentProxy.empty() || siteInfo.AlwaysDirect() {
-		return nil, err
+		return directDialer(url, siteInfo)
+	}
+
+	if config.RaceDelay > 0 && !siteInfo.IsConfirmedDirect() {
+		return raceConnect(url, siteInfo)
+	}
+
+	if srvconn, err = directDialer(url, siteInfo); err == nil {
+		return
 	}
 
 	if srvconn, socksErr := parentProxy.connect(url); socksErr == nil {
@@ -88,7 +173,7 @@ func routeConnect(url *URL, siteInfo *VisitCnt) (srvconn net.Conn, err error) {
 	return nil, err
 }
 
-func genRouteErrMsg(r *Request, siteInfo *VisitCnt) string {
+func genRouteErrMsg(r *Request, siteInfo *VisitCnt) template.HTML {
 	if config.AlwaysProxy {
 		return genErrMsg(r, nil, "Parent proxy connection failed, always use parent proxy.")
 	}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"text/template"
@@ -28,7 +30,13 @@ func getDirectList() string {
 }
 
 func updateDirectList() {
-	dl := strings.Join(siteStat.GetDirectList(), "\",\n\"")
+	domains := siteStat.GetDirectList()
+	var b strings.Builder
+	for _, d := range domains {
+		b.WriteString(",\n")
+		b.WriteString(strconv.Quote(d))
+	}
+	dl := b.String()
 	pac.dLRWMutex.Lock()
 	pac.directList = dl
 	pac.dLRWMutex.Unlock()
@@ -39,8 +47,7 @@ func init() {
 var httpProxy = 'PROXY {{.ProxyAddr}}; DIRECT';
 
 var directList = [
-"",
-"{{.DirectDomains}}"
+""{{.DirectDomains}}
 ];
 
 var directAcc = {};
@@ -53,8 +60,21 @@ var topLevel = {
 };
 
 // hostIsIP determines whether a host address is an IP address and whether
-// it is private. Currenly only handles IPv4 addresses.
+// it is private. Handles IPv4 and IPv6 addresses.
 function hostIsIP(host) {
+	if (host.indexOf(':') !== -1) {
+		var h = host.toLowerCase();
+		if (h.charAt(0) === '[' && h.charAt(h.length - 1) === ']') {
+			h = h.substring(1, h.length - 1);
+		}
+		if (h === '::1' || h === '::' ||
+			h.indexOf('fe80:') === 0 ||
+			h.indexOf('fc') === 0 || h.indexOf('fd') === 0 ||
+			h.indexOf('::ffff:') === 0) {
+			return [true, true];
+		}
+		return [true, false];
+	}
 	var part = host.split('.');
 	if (part.length != 4) {
 		return [false, false];
@@ -98,7 +118,7 @@ function host2Domain(host) {
 		return ""; // simple host name has no domain
 	}
 	// Find the second last dot
-	dot2ndLast = host.lastIndexOf(".", lastDot-1);
+	var dot2ndLast = host.lastIndexOf(".", lastDot-1);
 	if (dot2ndLast === -1)
 		return host;
 
@@ -134,8 +154,14 @@ function FindProxyForURL(url, host) {
 		Fatal("Internal error on generating pac file template:", err)
 	}
 
+	keys := make([]string, 0, len(topLevelDomain))
+	for k := range topLevelDomain {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	var buf bytes.Buffer
-	for k, _ := range topLevelDomain {
+	for _, k := range keys {
 		buf.WriteString(fmt.Sprintf("\t\"%s\": true,\n", k))
 	}
 	pac.topLevelDomain = buf.String()[:buf.Len()-2] // remove the final comma
@@ -200,9 +226,15 @@ func initPAC() {
 	// initPAC is done, direct list is updated
 	updateDirectList()
 	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
 		for {
-			time.Sleep(time.Minute)
-			updateDirectList()
+			select {
+			case <-ticker.C:
+				updateDirectList()
+			case <-quit:
+				return
+			}
 		}
 	}()
 }

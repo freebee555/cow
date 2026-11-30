@@ -1,8 +1,12 @@
 package main
 
 import (
+	"encoding/base64"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseUserPasswd(t *testing.T) {
@@ -102,5 +106,102 @@ func TestAuthIP(t *testing.T) {
 				t.Errorf("%s should NOT be allowed\n", td.ip)
 			}
 		}
+	}
+}
+
+func TestAuthIPv6Isolation(t *testing.T) {
+	origAllowed := auth.allowedClient
+	defer func() { auth.allowedClient = origAllowed }()
+
+	parseAllowedClient("192.168.1.0/24, 2001:db8::/32, ::1")
+
+	tests := []struct {
+		ip      string
+		allowed bool
+	}{
+		{"192.168.1.50", true},
+		{"192.168.2.50", false},
+		{"2001:db8::1", true},
+		{"2001:db9::1", false},
+		{"fe80::1", false},
+		{"::1", true},
+		{"not-an-ip", false},
+	}
+	for _, tt := range tests {
+		if got := authIP(tt.ip); got != tt.allowed {
+			t.Errorf("authIP(%q) = %v, want %v", tt.ip, got, tt.allowed)
+		}
+	}
+}
+
+func TestAuthTimeoutNoOverflow(t *testing.T) {
+	origConfig := config
+	origAuth := auth
+	defer func() {
+		config = origConfig
+		auth = origAuth
+	}()
+
+	initConfig("")
+	config.UserPasswd = "alice:secret"
+	initAuth()
+
+	if auth.authed == nil {
+		t.Fatal("auth.authed should be initialized")
+	}
+	if auth.authed.timeout != 2*time.Hour {
+		t.Fatalf("auth.authed.timeout = %v, want 2h", auth.authed.timeout)
+	}
+}
+
+func TestAuthBasicWithColonInPassword(t *testing.T) {
+	origAuth := auth
+	defer func() { auth = origAuth }()
+
+	auth.user = map[string]*authUser{
+		"alice": {passwd: "pass:with:colons"},
+	}
+
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	cc := &clientConn{Conn: server}
+	creds := base64.StdEncoding.EncodeToString([]byte("alice:pass:with:colons"))
+	if err := authBasic(cc, creds); err != nil {
+		t.Fatalf("authBasic failed with colon password: %v", err)
+	}
+
+	wrongCreds := base64.StdEncoding.EncodeToString([]byte("alice:wrong"))
+	if err := authBasic(cc, wrongCreds); err != errAuthRequired {
+		t.Fatalf("authBasic wrong password = %v, want errAuthRequired", err)
+	}
+}
+
+func TestDigestNonceSecurity(t *testing.T) {
+	nonce := genNonce()
+	if err := verifyNonce(nonce); err != nil {
+		t.Fatalf("verifyNonce(%q) unexpected error: %v", nonce, err)
+	}
+
+	// Tampered signature
+	parts := strings.Split(nonce, "-")
+	if len(parts) != 3 {
+		t.Fatalf("unexpected nonce format: %q", nonce)
+	}
+	tampered := parts[0] + "-" + parts[1] + "-" + strings.Repeat("0", 32)
+	if err := verifyNonce(tampered); err != errAuthRequired {
+		t.Errorf("verifyNonce tampered = %v, want errAuthRequired", err)
+	}
+
+	// Malformed
+	if err := verifyNonce("50ed159c"); err == nil {
+		t.Error("expected error for malformed nonce")
+	}
+
+	// Future timestamp beyond skew tolerance (would still fail signature if unsigned)
+	future := fmt.Sprintf("%x-0102030405060708-%s", time.Now().Add(time.Hour).Unix(), parts[2])
+	if err := verifyNonce(future); err == nil {
+		t.Error("expected error for future forged nonce")
 	}
 }

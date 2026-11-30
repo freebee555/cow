@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"html"
+	"html/template"
 	"io"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -72,6 +75,13 @@ func (dc directConn) String() string {
 	return "direct connection"
 }
 
+func (dc directConn) CloseWrite() error {
+	if cw, ok := dc.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.New("CloseWrite not supported")
+}
+
 type serverConnState byte
 
 const (
@@ -83,18 +93,24 @@ const (
 type serverConn struct {
 	net.Conn
 	bufRd       *bufio.Reader
-	buf         []byte // buffer for the buffered reader
 	hostPort    string
-	state       serverConnState
+	state       atomic.Int32
 	willCloseOn time.Time
 	siteInfo    *VisitCnt
-	visited     bool
+	visited     atomic.Bool
+}
+
+func (sv *serverConn) getState() serverConnState {
+	return serverConnState(sv.state.Load())
+}
+
+func (sv *serverConn) setState(s serverConnState) {
+	sv.state.Store(int32(s))
 }
 
 type clientConn struct {
 	net.Conn // connection to the proxy client
 	bufRd    *bufio.Reader
-	buf      []byte // buffer for the buffered reader
 	proxy    Proxy
 }
 
@@ -117,11 +133,9 @@ func addListenProxy(p Proxy) {
 }
 
 func newClientConn(cli net.Conn, proxy Proxy) *clientConn {
-	buf := httpBufPool.Get().([]byte)
 	c := &clientConn{
 		Conn:  cli,
-		buf:   buf,
-		bufRd: NewReaderFromBuf(cli, buf),
+		bufRd: getBufioReader(cli),
 		proxy: proxy,
 	}
 	if debug {
@@ -134,8 +148,7 @@ func newClientConn(cli net.Conn, proxy Proxy) *clientConn {
 func (c *clientConn) releaseBuf() {
 	if c.bufRd != nil {
 		// debug.Println("release client buffer")
-		httpBufPool.Put(c.buf)
-		c.buf = nil
+		putBufioReader(c.bufRd)
 		c.bufRd = nil
 	}
 }
@@ -306,7 +319,7 @@ func (c *clientConn) serve() {
 	// Refer to implementation.md for the design choices on parsing the request
 	// and response.
 	for {
-		if c.bufRd == nil || c.buf == nil {
+		if c.bufRd == nil {
 			panic("client read buffer nil")
 		}
 
@@ -316,7 +329,7 @@ func (c *clientConn) serve() {
 				return
 			}
 			if err != errClientTimeout {
-				sendErrorPage(c, "404 Bad request", "Bad request", err.Error())
+				sendErrorPage(c, statusBadReq, "Bad request", err.Error())
 				return
 			}
 			sendErrorPage(c, statusRequestTimeout, statusRequestTimeout,
@@ -378,7 +391,7 @@ func (c *clientConn) serve() {
 				if r.hasBody() {
 					// skip request body
 					debug.Printf("cli(%s) skip request body %v\n", c.RemoteAddr(), &r)
-					sendBody(SinkWriter{}, c.bufRd, int(r.ContLen), r.Chunking)
+					sendBody(SinkWriter{}, c.bufRd, r.ContLen, r.Chunking)
 				}
 				continue
 			}
@@ -433,12 +446,15 @@ func (c *clientConn) serve() {
 	}
 }
 
-func genErrMsg(r *Request, sv *serverConn, what string) string {
+func genErrMsg(r *Request, sv *serverConn, what string) template.HTML {
+	reqEsc := html.EscapeString(r.String())
+	whatEsc := html.EscapeString(what)
 	if sv == nil {
-		return fmt.Sprintf("<p>HTTP Request <strong>%v</strong></p> <p>%s</p>", r, what)
+		return template.HTML(fmt.Sprintf("<p>HTTP Request <strong>%s</strong></p> <p>%s</p>", reqEsc, whatEsc))
 	}
-	return fmt.Sprintf("<p>HTTP Request <strong>%v</strong></p> <p>%s</p> <p>Using %s.</p>",
-		r, what, sv.Conn)
+	svEsc := html.EscapeString(fmt.Sprint(sv.Conn))
+	return template.HTML(fmt.Sprintf("<p>HTTP Request <strong>%s</strong></p> <p>%s</p> <p>Using %s.</p>",
+		reqEsc, whatEsc, svEsc))
 }
 
 func (c *clientConn) handleBlockedRequest(r *Request, err error) error {
@@ -516,8 +532,8 @@ func (c *clientConn) readResponse(sv *serverConn, r *Request, rp *Response) (err
 	// After have received the first reponses from the server, we consider
 	// ther server as real instead of fake one caused by wrong DNS reply. So
 	// don't time out later.
-	sv.state = svSendRecvResponse
-	r.state = rsRecvBody
+	sv.setState(svSendRecvResponse)
+	r.setState(rsRecvBody)
 	r.releaseBuf()
 
 	if _, err = c.Write(rp.rawResponse()); err != nil {
@@ -527,7 +543,7 @@ func (c *clientConn) readResponse(sv *serverConn, r *Request, rp *Response) (err
 	rp.releaseBuf()
 
 	if rp.hasBody(r.Method) {
-		if err = sendBody(c, sv.bufRd, int(rp.ContLen), rp.Chunking); err != nil {
+		if err = sendBody(c, sv.bufRd, rp.ContLen, rp.Chunking); err != nil {
 			if debug {
 				debug.Printf("cli(%s) send body %v\n", c.RemoteAddr(), err)
 			}
@@ -548,7 +564,7 @@ func (c *clientConn) readResponse(sv *serverConn, r *Request, rp *Response) (err
 			return err
 		}
 	}
-	r.state = rsDone
+	r.setState(rsDone)
 	/*
 		if debug {
 			debug.Printf("[Finished] %v request %s %s\n", c.RemoteAddr(), r.Method, r.URL)
@@ -576,7 +592,7 @@ func (c *clientConn) getServerConn(r *Request) (*serverConn, error) {
 		// For websites like feedly, the site itself is not blocked, but the
 		// content it loads may result reset. So we should reset server
 		// connection state to just connected.
-		sv.state = svConnected
+		sv.setState(svConnected)
 		if debug {
 			debug.Printf("cli(%s) connPool get %s\n", c.RemoteAddr(), r.URL.HostPort)
 		}
@@ -629,10 +645,9 @@ func (sv *serverConn) isDirect() bool {
 }
 
 func (sv *serverConn) updateVisit() {
-	if sv.visited {
+	if !sv.visited.CompareAndSwap(false, true) {
 		return
 	}
-	sv.visited = true
 	if sv.isDirect() {
 		sv.siteInfo.DirectVisit()
 	} else {
@@ -642,16 +657,14 @@ func (sv *serverConn) updateVisit() {
 
 func (sv *serverConn) initBuf() {
 	if sv.bufRd == nil {
-		sv.buf = httpBufPool.Get().([]byte)
-		sv.bufRd = NewReaderFromBuf(sv, sv.buf)
+		sv.bufRd = getBufioReader(sv)
 	}
 }
 
 func (sv *serverConn) releaseBuf() {
 	if sv.bufRd != nil {
 		// debug.Println("release server buffer")
-		httpBufPool.Put(sv.buf)
-		sv.buf = nil
+		putBufioReader(sv.bufRd)
 		sv.bufRd = nil
 	}
 }
@@ -666,7 +679,7 @@ func (sv *serverConn) Close() error {
 }
 
 func (sv *serverConn) maybeFake() bool {
-	return sv.state == svConnected && sv.isDirect() && !sv.siteInfo.AlwaysDirect()
+	return sv.getState() == svConnected && sv.isDirect() && !sv.siteInfo.AlwaysDirect()
 }
 
 func setConnReadTimeout(cn net.Conn, d time.Duration, msg string) {
@@ -683,7 +696,7 @@ func unsetConnReadTimeout(cn net.Conn, msg string) {
 }
 
 func (sv *serverConn) setReadTimeout(msg string) {
-	to := readTimeout
+	to := getReadTimeout()
 	if sv.siteInfo.OnceBlocked() && to > defaultReadTimeout {
 		to = minReadTimeout
 	} else if sv.siteInfo.AsDirect() {
@@ -700,7 +713,7 @@ func (sv *serverConn) maybeSSLErr(cliStart time.Time) bool {
 	// If client closes connection very soon, maybe there's SSL error, maybe
 	// not (e.g. user stopped request).
 	// COW can't tell which is the case, so this detection is not reliable.
-	return sv.state > svConnected && time.Since(cliStart) < sslLeastDuration
+	return sv.getState() > svConnected && time.Since(cliStart) < sslLeastDuration
 }
 
 func (sv *serverConn) mayBeClosed() bool {
@@ -762,8 +775,8 @@ func copyServer2Client(sv *serverConn, c *clientConn, r *Request) (err error) {
 		}
 		// debug.Printf("srv(%s)->cli(%s) sent %d bytes data\n", r.URL.HostPort, c.RemoteAddr(), total)
 		// set state to rsRecvBody to indicate the request has partial response sent to client
-		r.state = rsRecvBody
-		sv.state = svSendRecvResponse
+		r.setState(rsRecvBody)
+		sv.setState(svSendRecvResponse)
 		if total > relayVisitThreshold {
 			sv.updateVisit()
 		}
@@ -800,18 +813,8 @@ func (sw *serverWriter) Write(p []byte) (int, error) {
 	return sw.sv.Write(p)
 }
 
-func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped notification, done chan struct{}) (err error) {
-	// sv.maybeFake may change during execution in this function.
-	// So need a variable to record the whether timeout is set.
-	deadlineIsSet := false
-	defer func() {
-		if deadlineIsSet {
-			// May need to retry, unset timeout here to avoid read client
-			// timeout on retry. Note c.Conn maybe closed when calling this.
-			unsetConnReadTimeout(c.Conn, "cli->srv after err")
-		}
-		close(done)
-	}()
+func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped *atomic.Bool, done chan struct{}) (err error) {
+	defer close(done)
 
 	var n int
 
@@ -832,7 +835,6 @@ func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped not
 		if n > 0 {
 			buffered, _ := c.bufRd.Peek(n) // should not return error
 			if _, err = w.Write(buffered); err != nil {
-				// debug.Printf("cli->srv write buffered err: %v\n", err)
 				return
 			}
 		}
@@ -852,42 +854,21 @@ func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped not
 		connectBufPool.Put(buf)
 	}()
 	for {
-		// debug.Println("cli->srv")
-		if sv.maybeFake() {
-			setConnReadTimeout(c.Conn, time.Second, "cli->srv")
-			deadlineIsSet = true
-		} else if deadlineIsSet {
-			// maybeFake may trun to false after timeout, but timeout should be unset
-			unsetConnReadTimeout(c.Conn, "cli->srv before read")
-			deadlineIsSet = false
-		}
 		if n, err = c.Read(buf); err != nil {
+			if isErrTimeout(err) && srvStopped.Load() {
+				return nil
+			}
 			if config.DetectSSLErr && sv.maybeFake() && (isErrConnReset(err) || err == io.EOF) &&
 				sv.maybeSSLErr(start) {
 				debug.Println("client connection closed very soon, taken as SSL error:", r)
 				siteStat.TempBlocked(r.URL)
-			} else if isErrTimeout(err) && !srvStopped.hasNotified() {
-				// debug.Printf("cli(%s)->srv(%s) timeout\n", c.RemoteAddr(), r.URL.HostPort)
-				continue
 			}
-			// debug.Printf("cli->srv read err: %v\n", err)
 			return
 		}
 
-		// copyServer2Client will detect write to closed server. Just store client content for retry.
 		if _, err = w.Write(buf[:n]); err != nil {
-			// XXX is it enough to only do block detection in copyServer2Client?
-			/*
-				if sv.maybeFake() && isErrConnReset(err) {
-					siteStat.TempBlocked(r.URL)
-					errl.Printf("copyClient2Server blocked site %d detected, retry\n", r.URL.HostPort)
-					return RetryError{err}
-				}
-			*/
-			// debug.Printf("cli->srv write err: %v\n", err)
 			return
 		}
-		// debug.Printf("cli(%s)->srv(%s) sent %d bytes data\n", c.RemoteAddr(), r.URL.HostPort, n)
 	}
 }
 
@@ -895,10 +876,9 @@ var connEstablished = []byte("HTTP/1.1 200 Tunnel established\r\n\r\n")
 
 // Do HTTP CONNECT
 func (sv *serverConn) doConnect(r *Request, c *clientConn) (err error) {
-	r.state = rsCreated
+	r.setState(rsCreated)
 
 	if !r.isRetry() {
-		// debug.Printf("send connection confirmation to %s->%s\n", c.RemoteAddr(), r.URL.HostPort)
 		if _, err = c.Write(connEstablished); err != nil {
 			debug.Printf("cli(%s) error send 200 Connecion established: %v\n",
 				c.RemoteAddr(), err)
@@ -908,24 +888,25 @@ func (sv *serverConn) doConnect(r *Request, c *clientConn) (err error) {
 
 	var cli2srvErr error
 	done := make(chan struct{})
-	srvStopped := newNotification()
+	var srvStopped atomic.Bool
 	go func() {
-		// debug.Printf("doConnect: cli(%s)->srv(%s)\n", c.RemoteAddr(), r.URL.HostPort)
-		cli2srvErr = copyClient2Server(c, sv, r, srvStopped, done)
+		cli2srvErr = copyClient2Server(c, sv, r, &srvStopped, done)
 		// Close sv to force read from server in copyServer2Client return.
 		// Note: there's no other code closing the server connection for CONNECT.
 		sv.Close()
 	}()
 
-	// debug.Printf("doConnect: srv(%s)->cli(%s)\n", r.URL.HostPort, c.RemoteAddr())
 	err = copyServer2Client(sv, c, r)
 	if isErrRetry(err) {
-		srvStopped.notify()
+		srvStopped.Store(true)
+		// Wake up blocked c.Read immediately instead of waiting for a polling timeout.
+		_ = c.Conn.SetReadDeadline(time.Unix(1, 0))
 		<-done
-		// debug.Printf("doConnect: cli(%s)->srv(%s) stopped\n", c.RemoteAddr(), r.URL.HostPort)
+		_ = c.Conn.SetReadDeadline(zeroTime)
 	} else {
 		// close client connection to force read from client in copyClient2Server return
 		c.Conn.Close()
+		<-done
 	}
 	if isErrRetry(cli2srvErr) {
 		return cli2srvErr
@@ -953,7 +934,7 @@ func (sv *serverConn) sendRequestBody(r *Request, c *clientConn) (err error) {
 		return
 	}
 
-	err = sendBody(newServerWriter(r, sv), c.bufRd, int(r.ContLen), r.Chunking)
+	err = sendBody(newServerWriter(r, sv), c.bufRd, r.ContLen, r.Chunking)
 	if err != nil {
 		errl.Printf("cli(%s) send request body error %v %s\n", c.RemoteAddr(), err, r)
 		if isErrOpWrite(err) {
@@ -969,14 +950,14 @@ func (sv *serverConn) sendRequestBody(r *Request, c *clientConn) (err error) {
 
 // Do HTTP request other that CONNECT
 func (sv *serverConn) doRequest(c *clientConn, r *Request, rp *Response) (err error) {
-	r.state = rsCreated
+	r.setState(rsCreated)
 	if err = sv.sendRequestHeader(r, c); err != nil {
 		return
 	}
 	if err = sv.sendRequestBody(r, c); err != nil {
 		return
 	}
-	r.state = rsSent
+	r.setState(rsSent)
 	if err = c.readResponse(sv, r, rp); err == nil {
 		sv.updateVisit()
 	}
@@ -984,7 +965,7 @@ func (sv *serverConn) doRequest(c *clientConn, r *Request, rp *Response) (err er
 }
 
 // Send response body if header specifies content length
-func sendBodyWithContLen(w io.Writer, r *bufio.Reader, contLen int) (err error) {
+func sendBodyWithContLen(w io.Writer, r *bufio.Reader, contLen int64) (err error) {
 	// debug.Println("Sending body with content length", contLen)
 	if contLen == 0 {
 		return
@@ -1015,53 +996,34 @@ func skipTrailer(r *bufio.Reader) error {
 	}
 }
 
-func skipCRLF(r *bufio.Reader) (err error) {
-	var buf [2]byte
-	if _, err = io.ReadFull(r, buf[:]); err != nil {
-		errl.Println("skip chunk body end:", err)
-		return
-	}
-	if buf[0] != '\r' || buf[1] != '\n' {
-		return fmt.Errorf("malformed chunk body end: %#v", string(buf[:]))
-	}
-	return
-}
-
 // Send response body if header specifies chunked encoding. rdSize specifies
 // the size of each read on Reader, it should be set to be the buffer size of
 // the Reader, this parameter is added for testing.
 func sendBodyChunked(w io.Writer, r *bufio.Reader, rdSize int) (err error) {
 	// debug.Println("Sending chunked body")
 	for {
-		var s []byte
-		// Read chunk size line, ignore chunk extension if any.
-		if s, err = PeekSlice(r, '\n'); err != nil {
-			errl.Println("peek chunk size:", err)
+		var line []byte
+		if line, err = r.ReadSlice('\n'); err != nil {
+			errl.Println("read chunk size:", err)
 			return
 		}
-		smid := bytes.IndexByte(s, ';')
+		smid := bytes.IndexByte(line, ';')
 		if smid == -1 {
-			smid = len(s)
+			smid = len(line)
 		} else {
 			// use error log to find usage of chunk extension
-			errl.Printf("got chunk extension: %s\n", s)
+			errl.Printf("got chunk extension: %s\n", line)
 		}
 		var size int64
-		if size, err = ParseIntFromBytes(TrimSpace(s[:smid]), 16); err != nil {
+		if size, err = ParseIntFromBytes(TrimSpace(line[:smid]), 16); err != nil {
 			errl.Println("chunk size invalid:", err)
 			return
 		}
-		/*
-			if debug {
-				// To debug getting malformed response status line with "0\r\n".
-				if c, ok := w.(*clientConn); ok {
-					debug.Printf("cli(%s) chunk size %d %#v\n", c.RemoteAddr(), size, string(s))
-				}
-			}
-		*/
+		if size < 0 {
+			return fmt.Errorf("negative chunk size: %d", size)
+		}
 		if size == 0 {
-			Skip(r, len(s))
-			if err = skipCRLF(r); err != nil {
+			if err = skipTrailer(r); err != nil {
 				return
 			}
 			if _, err = w.Write([]byte(chunkEnd)); err != nil {
@@ -1069,12 +1031,11 @@ func sendBodyChunked(w io.Writer, r *bufio.Reader, rdSize int) (err error) {
 			}
 			return
 		}
-		// RFC 2616 19.3 only suggest tolerating single LF for
-		// headers, not for chunked encoding. So assume the server will send
-		// CRLF. If not, the following parse int may find errors.
-		total := len(s) + int(size) + 2 // total data size for this chunk, including ending CRLF
-		// PeekSlice will not advance reader, so we can just copy total sized data.
-		if err = copyN(w, r, total, rdSize); err != nil {
+		if _, err = w.Write(line); err != nil {
+			debug.Println("send chunk size line:", err)
+			return
+		}
+		if err = copyN(w, r, size+2, rdSize); err != nil {
 			debug.Println("copy chunked data:", err)
 			return
 		}
@@ -1083,44 +1044,43 @@ func sendBodyChunked(w io.Writer, r *bufio.Reader, rdSize int) (err error) {
 
 const chunkEnd = "0\r\n\r\n"
 
-func sendBodySplitIntoChunk(w io.Writer, r *bufio.Reader) (err error) {
-	// debug.Printf("sendBodySplitIntoChunk called\n")
-	var b []byte
+func sendBodySplitIntoChunk(w io.Writer, r *bufio.Reader) error {
+	buf := connectBufPool.Get().([]byte)
+	defer connectBufPool.Put(buf)
+
 	for {
-		b, err = ReadNext(r)
-		// debug.Println("split into chunk n =", n, "err =", err)
+		n, err := r.Read(buf)
+		if n > 0 {
+			chunkSize := []byte(fmt.Sprintf("%x\r\n", n))
+			if _, werr := w.Write(chunkSize); werr != nil {
+				debug.Printf("write chunk size %v\n", werr)
+				return werr
+			}
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				debug.Println("write chunk data:", werr)
+				return werr
+			}
+			if _, werr := w.Write([]byte(CRLF)); werr != nil {
+				debug.Println("write chunk ending CRLF:", werr)
+				return werr
+			}
+		}
 		if err != nil {
 			if err == io.EOF {
-				// EOF is expected here as the server is closing connection.
-				// debug.Println("end chunked encoding")
-				_, err = w.Write([]byte(chunkEnd))
-				if err != nil {
-					debug.Println("write chunk end 0", err)
+				if _, werr := w.Write([]byte(chunkEnd)); werr != nil {
+					debug.Println("write chunk end 0", werr)
+					return werr
 				}
-				return
+				return nil
 			}
 			debug.Println("read error in sendBodySplitIntoChunk", err)
-			return
-		}
-
-		chunkSize := []byte(fmt.Sprintf("%x\r\n", len(b)))
-		if _, err = w.Write(chunkSize); err != nil {
-			debug.Printf("write chunk size %v\n", err)
-			return
-		}
-		if _, err = w.Write(b); err != nil {
-			debug.Println("write chunk data:", err)
-			return
-		}
-		if _, err = w.Write([]byte(CRLF)); err != nil {
-			debug.Println("write chunk ending CRLF:", err)
-			return
+			return err
 		}
 	}
 }
 
 // Send message body.
-func sendBody(w io.Writer, bufRd *bufio.Reader, contLen int, chunk bool) (err error) {
+func sendBody(w io.Writer, bufRd *bufio.Reader, contLen int64, chunk bool) (err error) {
 	// chunked encoding has precedence over content length
 	// COW does not sanitize response header, but can correctly handle it
 	if chunk {
@@ -1128,7 +1088,7 @@ func sendBody(w io.Writer, bufRd *bufio.Reader, contLen int, chunk bool) (err er
 	} else if contLen >= 0 {
 		// It's possible to have content length 0 if server response has no
 		// body.
-		err = sendBodyWithContLen(w, bufRd, int(contLen))
+		err = sendBodyWithContLen(w, bufRd, contLen)
 	} else {
 		// Must be reading server response here, because sendBody is called in
 		// reading response iff chunked or content length > 0.

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -466,4 +468,348 @@ func TestSocksProxyRoutingFailure(t *testing.T) {
 	if reply[1] == 0x00 {
 		t.Error("unexpected success reply for unreachable address")
 	}
+}
+
+// ============================================================================
+// Pipe-based unit/integration tests (work without loopback TCP socket perms)
+// ============================================================================
+
+type pipeAddrConn struct {
+	net.Conn
+	local  net.Addr
+	remote net.Addr
+}
+
+func (c *pipeAddrConn) LocalAddr() net.Addr  { return c.local }
+func (c *pipeAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestSocksPipeHandshakeAndPortValidation(t *testing.T) {
+	origAuth := auth
+	origConfig := config
+	defer func() {
+		auth = origAuth
+		config = origConfig
+	}()
+
+	t.Run("rejects wrong SOCKS version", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		defer cli.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleSocksConnection(srv)
+		}()
+		cli.SetDeadline(time.Now().Add(2 * time.Second))
+		cli.Write([]byte{0x04, 0x01, 0x00})
+		buf := make([]byte, 2)
+		if _, err := io.ReadFull(cli, buf); err == nil {
+			t.Errorf("expected connection close for SOCKS4, got %v", buf)
+		}
+		<-done
+	})
+
+	t.Run("rejects client missing no-auth method with 0xFF", func(t *testing.T) {
+		auth.required = false
+		srv, cli := net.Pipe()
+		defer cli.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleSocksConnection(srv)
+		}()
+		cli.SetDeadline(time.Now().Add(2 * time.Second))
+		cli.Write([]byte{0x05, 0x01, 0x02}) // only user/pass offered when no auth required
+		buf := make([]byte, 2)
+		if _, err := io.ReadFull(cli, buf); err != nil {
+			t.Fatalf("read reply: %v", err)
+		}
+		if buf[0] != 0x05 || buf[1] != 0xFF {
+			t.Fatalf("got {0x%02x, 0x%02x}, want {0x05, 0xFF}", buf[0], buf[1])
+		}
+		<-done
+	})
+
+	t.Run("rejects zero port and empty domain with 0x08", func(t *testing.T) {
+		auth.required = false
+		for _, req := range [][]byte{
+			{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 0},
+			{0x05, 0x01, 0x00, 0x03, 0, 0, 80},
+		} {
+			srv, cli := net.Pipe()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				handleSocksConnection(srv)
+			}()
+			cli.SetDeadline(time.Now().Add(2 * time.Second))
+			cli.Write([]byte{0x05, 0x01, 0x00})
+			m := make([]byte, 2)
+			io.ReadFull(cli, m)
+			cli.Write(req)
+			rep := make([]byte, 10)
+			if _, err := io.ReadFull(cli, rep); err != nil {
+				t.Fatalf("read reply: %v", err)
+			}
+			if rep[1] != 0x08 {
+				t.Errorf("got reply 0x%02x, want 0x08", rep[1])
+			}
+			cli.Close()
+			<-done
+		}
+	})
+
+	t.Run("rejects disallowed port with 0x02", func(t *testing.T) {
+		auth.required = false
+		initConfig("") // populates defaultTunnelAllowedPort (80, 443, ...)
+		srv, cli := net.Pipe()
+		defer cli.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleSocksConnection(srv)
+		}()
+		cli.SetDeadline(time.Now().Add(2 * time.Second))
+		cli.Write([]byte{0x05, 0x01, 0x00})
+		m := make([]byte, 2)
+		io.ReadFull(cli, m)
+		// CONNECT 127.0.0.1:9999 (not in defaultTunnelAllowedPort)
+		cli.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x27, 0x0F})
+		rep := make([]byte, 10)
+		if _, err := io.ReadFull(cli, rep); err != nil {
+			t.Fatalf("read reply: %v", err)
+		}
+		if rep[1] != 0x02 {
+			t.Fatalf("got reply 0x%02x, want 0x02 (not allowed by ruleset)", rep[1])
+		}
+		<-done
+	})
+}
+
+func TestSocksPipeAuthentication(t *testing.T) {
+	origConfig := config
+	origAuth := auth
+	defer func() {
+		config = origConfig
+		auth = origAuth
+	}()
+
+	initConfig("")
+	config.UserPasswd = "alice:s3cret:1080"
+	config.AllowedClient = "10.0.0.0/8, 2001:db8::/32"
+	initAuth()
+
+	t.Run("RFC 1929 auth succeeds on matching port", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		defer cli.Close()
+		wrapped := &pipeAddrConn{
+			Conn:   srv,
+			local:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1080},
+			remote: &net.TCPAddr{IP: net.ParseIP("192.168.1.5"), Port: 50000},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleSocksConnection(wrapped)
+		}()
+
+		cli.SetDeadline(time.Now().Add(2 * time.Second))
+		cli.Write([]byte{0x05, 0x02, 0x00, 0x02})
+		m := make([]byte, 2)
+		if _, err := io.ReadFull(cli, m); err != nil || m[0] != 0x05 || m[1] != 0x02 {
+			t.Fatalf("method reply = %v, err = %v", m, err)
+		}
+		// RFC 1929: ver=1, ulen=5, alice, plen=6, s3cret
+		authPkt := append([]byte{0x01, 5}, []byte("alice")...)
+		authPkt = append(authPkt, 6)
+		authPkt = append(authPkt, []byte("s3cret")...)
+		cli.Write(authPkt)
+		ap := make([]byte, 2)
+		if _, err := io.ReadFull(cli, ap); err != nil || ap[0] != 0x01 || ap[1] != 0x00 {
+			t.Fatalf("auth reply = %v, err = %v", ap, err)
+		}
+		// Send disallowed port 9999 so handler returns cleanly without dialing
+		cli.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x27, 0x0F})
+		rep := make([]byte, 10)
+		io.ReadFull(cli, rep)
+		if rep[1] != 0x02 {
+			t.Fatalf("got reply 0x%02x, want 0x02", rep[1])
+		}
+		<-done
+	})
+
+	t.Run("RFC 1929 rejects wrong password", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		defer cli.Close()
+		wrapped := &pipeAddrConn{
+			Conn:   srv,
+			local:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1080},
+			remote: &net.TCPAddr{IP: net.ParseIP("192.168.1.5"), Port: 50001},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleSocksConnection(wrapped)
+		}()
+
+		cli.SetDeadline(time.Now().Add(2 * time.Second))
+		cli.Write([]byte{0x05, 0x01, 0x02})
+		m := make([]byte, 2)
+		io.ReadFull(cli, m)
+		authPkt := append([]byte{0x01, 5}, []byte("alice")...)
+		authPkt = append(authPkt, 5)
+		authPkt = append(authPkt, []byte("wrong")...)
+		cli.Write(authPkt)
+		ap := make([]byte, 2)
+		if _, err := io.ReadFull(cli, ap); err != nil || ap[0] != 0x01 || ap[1] != 0x01 {
+			t.Fatalf("auth reply = %v, err = %v, want {1, 1}", ap, err)
+		}
+		<-done
+	})
+
+	t.Run("IPv6 allowedClient skips user/pass", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		defer cli.Close()
+		wrapped := &pipeAddrConn{
+			Conn:   srv,
+			local:  &net.TCPAddr{IP: net.ParseIP("::1"), Port: 1080},
+			remote: &net.TCPAddr{IP: net.ParseIP("2001:db8::42"), Port: 50002},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleSocksConnection(wrapped)
+		}()
+
+		cli.SetDeadline(time.Now().Add(2 * time.Second))
+		cli.Write([]byte{0x05, 0x01, 0x00})
+		m := make([]byte, 2)
+		if _, err := io.ReadFull(cli, m); err != nil || m[0] != 0x05 || m[1] != 0x00 {
+			t.Fatalf("expected no-auth 0x00 for allowed IPv6 client, got %v err=%v", m, err)
+		}
+		cli.Close()
+		<-done
+	})
+
+	t.Run("non-allowed IPv6 cannot bypass auth", func(t *testing.T) {
+		srv, cli := net.Pipe()
+		defer cli.Close()
+		wrapped := &pipeAddrConn{
+			Conn:   srv,
+			local:  &net.TCPAddr{IP: net.ParseIP("::1"), Port: 1080},
+			remote: &net.TCPAddr{IP: net.ParseIP("2001:db9::42"), Port: 50003},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleSocksConnection(wrapped)
+		}()
+
+		cli.SetDeadline(time.Now().Add(2 * time.Second))
+		cli.Write([]byte{0x05, 0x01, 0x00}) // only offers no-auth
+		m := make([]byte, 2)
+		if _, err := io.ReadFull(cli, m); err != nil || m[0] != 0x05 || m[1] != 0xFF {
+			t.Fatalf("expected 0xFF rejection for non-allowed IPv6 client, got %v err=%v", m, err)
+		}
+		<-done
+	})
+}
+
+type mockParentPoolForRetry struct {
+	dial func(*URL) (net.Conn, error)
+}
+
+func (m *mockParentPoolForRetry) add(ParentProxy) {}
+func (m *mockParentPoolForRetry) empty() bool     { return false }
+func (m *mockParentPoolForRetry) connect(u *URL) (net.Conn, error) {
+	return m.dial(u)
+}
+func (m *mockParentPoolForRetry) resetFailures() {}
+
+type resetDirectConn struct {
+	net.Conn
+}
+
+func (r *resetDirectConn) Read(p []byte) (int, error) {
+	n, err := r.Conn.Read(p)
+	if err != nil {
+		return n, &net.OpError{Op: "read", Err: syscall.ECONNRESET}
+	}
+	return n, nil
+}
+
+func TestSocksPipePostConnectGFWRetry(t *testing.T) {
+	origParent := parentProxy
+	origSS := siteStat
+	defer func() {
+		parentProxy = origParent
+		siteStat = origSS
+	}()
+
+	siteStat = newSiteStat()
+	parentSrv, parentCli := net.Pipe()
+	defer parentCli.Close()
+
+	parentProxy = &mockParentPoolForRetry{
+		dial: func(u *URL) (net.Conn, error) {
+			return socksConn{Conn: parentSrv, parent: newSocksParent("mock:1080")}, nil
+		},
+	}
+
+	// Client <-> SOCKS5 server pipe
+	cliApp, cliProxySide := net.Pipe()
+	defer cliApp.Close()
+
+	// Simulated blocked direct server pipe (reads ClientHello, then resets)
+	directProxySide, directRemoteSide := net.Pipe()
+
+	url, _ := ParseRequestURI("https://blocked-sni.example.com:443")
+	siteInfo := siteStat.GetVisitCnt(url)
+	sv := newServerConn(directConn{&resetDirectConn{directProxySide}}, url.HostPort, siteInfo)
+
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		relaySocksWithRetry(cliProxySide, url, siteInfo, sv)
+	}()
+
+	// Handle direct side: read ClientHello then close (triggers ECONNRESET)
+	go func() {
+		buf := make([]byte, 64)
+		directRemoteSide.Read(buf)
+		directRemoteSide.Close()
+	}()
+
+	// Handle parent proxy side: receive replayed ClientHello and send response
+	parentGot := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, _ := parentCli.Read(buf)
+		parentGot <- string(buf[:n])
+		parentCli.Write([]byte("SERVER-TLS-OK"))
+		parentCli.Close()
+	}()
+
+	cliApp.SetDeadline(time.Now().Add(5 * time.Second))
+	clientHello := []byte("CLIENT-HELLO-SNI")
+	if _, err := cliApp.Write(clientHello); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+
+	resp := make([]byte, 64)
+	n, err := cliApp.Read(resp)
+	if err != nil {
+		t.Fatalf("client read failed: %v", err)
+	}
+	if string(resp[:n]) != "SERVER-TLS-OK" {
+		t.Fatalf("got %q, want SERVER-TLS-OK", string(resp[:n]))
+	}
+	if got := <-parentGot; !bytes.Equal([]byte(got), clientHello) {
+		t.Fatalf("parent proxy got %q, want %q", got, string(clientHello))
+	}
+	if !siteInfo.AsTempBlocked() {
+		t.Error("expected siteInfo to be marked TempBlocked after post-connect RST")
+	}
+
+	cliApp.Close()
+	<-relayDone
 }

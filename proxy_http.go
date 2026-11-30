@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +33,17 @@ func (proxy *httpProxy) Addr() string {
 	return proxy.addr
 }
 
+func (hp *httpProxy) pacURL() string {
+	host, _, _ := net.SplitHostPort(hp.addr)
+	if host == "" || host == "0.0.0.0" {
+		return fmt.Sprintf("http://<hostip>:%s/pac", hp.port)
+	}
+	if hp.addrInPAC == "" {
+		return fmt.Sprintf("http://%s/pac", hp.addr)
+	}
+	return fmt.Sprintf("http://%s/pac", hp.addrInPAC)
+}
+
 func (hp *httpProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 	defer wg.Done()
 	ln, err := net.Listen("tcp", hp.addr)
@@ -39,26 +51,17 @@ func (hp *httpProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 		fmt.Println("listen http failed:", err)
 		return
 	}
-	var exit bool
+	var exit atomic.Bool
 	go func() {
 		<-quit
-		exit = true
+		exit.Store(true)
 		ln.Close()
 	}()
-	host, _, _ := net.SplitHostPort(hp.addr)
-	var pacURL string
-	if host == "" || host == "0.0.0.0" {
-		pacURL = fmt.Sprintf("http://<hostip>:%s/pac", hp.port)
-	} else if hp.addrInPAC == "" {
-		pacURL = fmt.Sprintf("http://%s/pac", hp.addr)
-	} else {
-		pacURL = fmt.Sprintf("http://%s/pac", hp.addrInPAC)
-	}
-	info.Printf("COW %s listen http %s, PAC url %s\n", version, hp.addr, pacURL)
+	info.Printf("COW %s listen http %s, PAC url %s\n", version, hp.addr, hp.pacURL())
 
 	for {
 		conn, err := ln.Accept()
-		if err != nil && !exit {
+		if err != nil && !exit.Load() {
 			errl.Printf("http proxy(%s) accept %v\n", ln.Addr(), err)
 			if isErrTooManyOpenFd(err) {
 				connPool.CloseAll()
@@ -66,7 +69,7 @@ func (hp *httpProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 			time.Sleep(time.Millisecond)
 			continue
 		}
-		if exit {
+		if exit.Load() {
 			debug.Println("exiting the http listener")
 			break
 		}

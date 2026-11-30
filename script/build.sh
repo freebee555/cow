@@ -1,58 +1,43 @@
 #!/bin/bash
 
-cd "$( dirname "${BASH_SOURCE[0]}" )/.."
+set -euo pipefail
 
-version=`grep '^version=' ./install-cow.sh | sed -s 's/version=//'`
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+version=$(grep -E '^\s*version\s*=' ./config.go | sed -E 's/.*"([^"]+)".*/\1/')
 echo "creating cow binary version $version"
 
 mkdir -p bin
 build() {
-    local name
-    local goos
-    local goarch
-    local goarm
-    local cgo
-    local armv
+    local goos="$1"
+    local goarch="$2"
+    local arch="$3"
+    local cgo="CGO_ENABLED=0"
+    local name="cow-${arch}-${version}"
 
-    goos="GOOS=$1"
-    goarch="GOARCH=$2"
-    arch=$3
-    if [[ $2 == "arm" ]]; then
-        armv=`echo $arch | grep -o [0-9]`
-        goarm="GOARM=$armv"
-    fi
-
-    if [[ $1 == "darwin" ]]; then
-        # Enable CGO for OS X so change network location will not cause problem.
+    if [[ "$goos" == "darwin" ]]; then
         cgo="CGO_ENABLED=1"
-    else
-        cgo="CGO_ENABLED=0"
     fi
 
-    name=cow-$arch-$version
     echo "building $name"
-    echo $cgo $goos $goarch $goarm go build
-    eval $cgo $goos $goarch $goarm go build || exit 1
-    if [[ $1 == "windows" ]]; then
-        mv cow.exe script
-        pushd script
+    if [[ "$goos" == "windows" ]]; then
+        env $cgo GOOS="$goos" GOARCH="$goarch" go build -o cow.exe .
+        mv cow.exe script/
+        pushd script >/dev/null
         sed -e 's/$/\r/' ../doc/sample-config/rc > rc.txt
-        zip $name.zip cow.exe cow-taskbar.exe cow-hide.exe rc.txt
+        zip -q "$name.zip" cow.exe cow-taskbar.exe cow-hide.exe rc.txt
         rm -f cow.exe rc.txt
-        mv $name.zip ../bin/
-        popd
+        mv "$name.zip" ../bin/
+        popd >/dev/null
     else
-        mv cow bin/$name
-        gzip -f bin/$name
+        env $cgo GOOS="$goos" GOARCH="$goarch" go build -o "bin/$name" .
+        gzip -f "bin/$name"
     fi
 }
 
 build darwin amd64 mac64
-#build darwin 386 mac32
+build darwin arm64 mac-arm64
 build linux amd64 linux64
-build linux 386 linux32
-build linux arm linux-armv5tel
-build linux arm linux-armv6l
-build linux arm linux-armv7l
+build linux arm64 linux-arm64
 build windows amd64 win64
 build windows 386 win32

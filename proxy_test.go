@@ -3,9 +3,16 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"io"
+	"net"
 	"strings"
 	"testing"
+	"time"
 )
+
+func makeDummyPipeConn() (net.Conn, net.Conn) {
+	return net.Pipe()
+}
 
 func TestSendBodyChunked(t *testing.T) {
 	testData := []struct {
@@ -103,5 +110,96 @@ func TestInitSelfListenAddr(t *testing.T) {
 		if td.self && td.r.URL.Host == "" {
 			t.Error("isSelfRequest should set url host", td.r.Header.Host)
 		}
+	}
+}
+
+func TestSendBodyChunkedStreaming(t *testing.T) {
+	pr, pw := io.Pipe()
+	outR, outW := io.Pipe()
+
+	errCh := make(chan error, 1)
+	go func() {
+		br := getBufioReader(pr)
+		defer putBufioReader(br)
+		err := sendBodyChunked(outW, br, httpBufSize)
+		outW.CloseWithError(err)
+		errCh <- err
+	}()
+
+	// Write a tiny 5-byte chunk WITHOUT closing pw — must stream immediately.
+	if _, err := pw.Write([]byte("5\r\nhello\r\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	gotCh := make(chan string, 1)
+	go func() {
+		buf := make([]byte, len("5\r\nhello\r\n"))
+		io.ReadFull(outR, buf)
+		gotCh <- string(buf)
+	}()
+
+	select {
+	case got := <-gotCh:
+		if got != "5\r\nhello\r\n" {
+			t.Fatalf("got %q, want %q", got, "5\\r\\nhello\\r\\n")
+		}
+	case <-time.After(2 * time.Second):
+		pw.Close()
+		outR.Close()
+		t.Fatal("sendBodyChunked blocked waiting for 4096 bytes")
+	}
+
+	pw.Write([]byte("0\r\n\r\n"))
+	pw.Close()
+
+	rest, _ := io.ReadAll(outR)
+	if string(rest) != "0\r\n\r\n" {
+		t.Fatalf("got trailing %q, want 0\\r\\n\\r\\n", string(rest))
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("sendBodyChunked error: %v", err)
+	}
+}
+
+func TestSendBodySplitIntoChunk(t *testing.T) {
+	br := getBufioReader(strings.NewReader("hello world"))
+	defer putBufioReader(br)
+	var out bytes.Buffer
+	if err := sendBodySplitIntoChunk(&out, br); err != nil {
+		t.Fatalf("sendBodySplitIntoChunk error: %v", err)
+	}
+	want := "b\r\nhello world\r\n0\r\n\r\n"
+	if out.String() != want {
+		t.Errorf("got %q, want %q", out.String(), want)
+	}
+}
+
+func TestPACXSSQuoting(t *testing.T) {
+	origSS := siteStat
+	defer func() {
+		siteStat = origSS
+		updateDirectList()
+	}()
+
+	ss := newSiteStat()
+	ss.vcLock.Lock()
+	ss.Vcnt[`evil.com";alert(1);//`] = newVisitCnt(userCnt, 0)
+	ss.vcLock.Unlock()
+	siteStat = ss
+	updateDirectList()
+
+	srv, cli := net.Pipe()
+	defer srv.Close()
+	defer cli.Close()
+	cc := &clientConn{
+		Conn:  srv,
+		proxy: newHttpProxy("127.0.0.1:7777", "127.0.0.1:7777"),
+	}
+	pacBytes := string(genPAC(cc))
+	if strings.Contains(pacBytes, `"evil.com";alert(1);//"`) {
+		t.Fatalf("PAC output did not escape domain string: %s", pacBytes)
+	}
+	if !strings.Contains(pacBytes, `"evil.com\";alert(1);//"`) {
+		t.Fatalf("PAC output missing properly escaped domain: %s", pacBytes)
 	}
 }

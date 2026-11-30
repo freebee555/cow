@@ -8,9 +8,8 @@ import (
 	"io"
 	"net"
 	"os"
-	"path"
+	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 
 	"bufio"
@@ -229,6 +228,9 @@ func isDirExists(path string) error {
 }
 
 func getUserHomeDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
 	home := os.Getenv("HOME")
 	if home == "" {
 		fmt.Println("HOME environment variable is empty")
@@ -239,46 +241,47 @@ func getUserHomeDir() string {
 func expandTilde(pth string) string {
 	if len(pth) > 0 && pth[0] == '~' {
 		home := getUserHomeDir()
-		return path.Join(home, pth[1:])
+		return filepath.Join(home, pth[1:])
 	}
 	return pth
 }
 
-// copyN copys N bytes from src to dst, reading at most rdSize for each read.
-// rdSize should <= buffer size of the buffered reader.
-// Returns any encountered error.
-func copyN(dst io.Writer, src *bufio.Reader, n, rdSize int) (err error) {
-	// Most of the copy is copied from io.Copy
+// copyN copies N bytes from src to dst, reading at most rdSize bytes per read.
+// Returns any encountered error (including io.EOF if fewer than n bytes remain).
+func copyN(dst io.Writer, src *bufio.Reader, n int64, rdSize int) error {
+	if rdSize <= 0 {
+		rdSize = httpBufSize
+	}
+	var buf []byte
+	if rdSize <= httpBufSize {
+		raw := httpBufPool.Get().([]byte)
+		defer httpBufPool.Put(raw)
+		buf = raw[:rdSize]
+	} else {
+		buf = make([]byte, rdSize)
+	}
+
 	for n > 0 {
-		var b []byte
-		var er error
-		if n > rdSize {
-			b, er = ReadN(src, rdSize)
-		} else {
-			b, er = ReadN(src, n)
+		toRead := len(buf)
+		if n < int64(toRead) {
+			toRead = int(n)
 		}
-		nr := len(b)
-		n -= nr
+		nr, er := src.Read(buf[:toRead])
 		if nr > 0 {
-			nw, ew := dst.Write(b)
+			n -= int64(nr)
+			nw, ew := dst.Write(buf[:nr])
 			if ew != nil {
-				err = ew
-				break
+				return ew
 			}
 			if nr != nw {
-				err = io.ErrShortWrite
-				break
+				return io.ErrShortWrite
 			}
 		}
-		if er == io.EOF {
-			break
-		}
 		if er != nil {
-			err = er
-			break
+			return er
 		}
 	}
-	return err
+	return nil
 }
 
 func md5sum(ss ...string) string {
@@ -289,38 +292,26 @@ func md5sum(ss ...string) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-// hostIsIP determines whether a host address is an IP address and whether
-// it is private. Currenly only handles IPv4 addresses.
+// hostIsIP determines whether a host address is an IP address (IPv4 or IPv6)
+// and whether it is private/loopback/link-local/unspecified.
 func hostIsIP(host string) (isIP, isPrivate bool) {
-	part := strings.Split(host, ".")
-	if len(part) != 4 {
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	ip := net.ParseIP(trimmed)
+	if ip == nil {
 		return false, false
 	}
-	for _, i := range part {
-		if len(i) == 0 || len(i) > 3 {
-			return false, false
-		}
-		n, err := strconv.Atoi(i)
-		if err != nil || n < 0 || n > 255 {
-			return false, false
-		}
+	if ip4 := ip.To4(); ip4 != nil {
+		isPrivate = ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified()
+		return true, isPrivate
 	}
-	if part[0] == "127" || part[0] == "10" || (part[0] == "192" && part[1] == "168") {
-		return true, true
-	}
-	if part[0] == "172" {
-		n, _ := strconv.Atoi(part[1])
-		if 16 <= n && n <= 31 {
-			return true, true
-		}
-	}
-	return true, false
+	isPrivate = ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	return true, isPrivate
 }
 
 // NetNbitIPv4Mask returns a IPMask with highest n bit set.
 func NewNbitIPv4Mask(n int) net.IPMask {
-	if n > 32 {
-		panic("NewNbitIPv4Mask: bit number > 32")
+	if n < 0 || n > 32 {
+		panic("NewNbitIPv4Mask: bit number out of range [0, 32]")
 	}
 	mask := []byte{0, 0, 0, 0}
 	for id := 0; id < 4; id++ {

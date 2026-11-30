@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,17 +35,17 @@ func (sp *socksProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 		fmt.Println("listen socks5 failed:", err)
 		return
 	}
-	var exit bool
+	var exit atomic.Bool
 	go func() {
 		<-quit
-		exit = true
+		exit.Store(true)
 		ln.Close()
 	}()
 	info.Printf("COW %s listen socks5 %s\n", version, sp.addr)
 
 	for {
 		conn, err := ln.Accept()
-		if err != nil && !exit {
+		if err != nil && !exit.Load() {
 			errl.Printf("socks5 proxy(%s) accept %v\n", ln.Addr(), err)
 			if isErrTooManyOpenFd(err) {
 				connPool.CloseAll()
@@ -51,37 +53,43 @@ func (sp *socksProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 			time.Sleep(time.Millisecond)
 			continue
 		}
-		if exit {
+		if exit.Load() {
 			debug.Println("exiting the socks5 listener")
 			break
-		}
-		if debug {
-			debug.Printf("socks5(%s) client connected\n", conn.RemoteAddr())
 		}
 		go handleSocksConnection(conn)
 	}
 }
 
 // handleSocksConnection performs SOCKS5 server-side handshake (RFC 1928),
-// routes the target through COW's decision engine, and relays data bidirectionally.
+// enforces auth & allowed ports, routes the target through COW's decision engine,
+// and relays data bidirectionally with post-connect GFW detection and retry.
 func handleSocksConnection(clientConn net.Conn) {
-	defer clientConn.Close()
+	if debug {
+		debug.Printf("socks5(%s) client connected, total %d clients\n",
+			clientConn.RemoteAddr(), incCliCnt())
+	}
+	defer func() {
+		if debug {
+			debug.Printf("socks5(%s) closed, total %d clients\n",
+				clientConn.RemoteAddr(), decCliCnt())
+		}
+		clientConn.Close()
+	}()
 
-	header := make([]byte, 2)
-	if _, err := io.ReadFull(clientConn, header); err != nil {
-		return
-	}
-	nMethods := int(header[1])
-	methods := make([]byte, nMethods)
-	if _, err := io.ReadFull(clientConn, methods); err != nil {
-		return
-	}
-	if _, err := clientConn.Write([]byte{0x05, 0x00}); err != nil {
+	// Bound the handshake phase to prevent slow-client goroutine/fd exhaustion.
+	clientConn.SetDeadline(time.Now().Add(clientConnTimeout))
+
+	if !negotiateSocksMethod(clientConn) {
 		return
 	}
 
 	req := make([]byte, 4)
 	if _, err := io.ReadFull(clientConn, req); err != nil {
+		return
+	}
+	if req[0] != 0x05 || req[2] != 0x00 {
+		sendSocksReply(clientConn, 0x01)
 		return
 	}
 	if req[1] != 0x01 {
@@ -101,6 +109,12 @@ func handleSocksConnection(clientConn net.Conn) {
 
 	var url URL
 	url.ParseHostPort(hostPort)
+
+	if len(config.TunnelAllowedPort) > 0 && !config.TunnelAllowedPort[url.Port] {
+		sendSocksReply(clientConn, 0x02)
+		return
+	}
+
 	siteInfo := siteStat.GetVisitCnt(&url)
 
 	srvconn, err := routeConnect(&url, siteInfo)
@@ -108,13 +122,102 @@ func handleSocksConnection(clientConn net.Conn) {
 		sendSocksReply(clientConn, socksErrToReply(err))
 		return
 	}
-	defer srvconn.Close()
 
 	sv := newServerConn(srvconn, url.HostPort, siteInfo)
+	if debug {
+		debug.Printf("socks5 connected to %s %d concurrent connections\n",
+			sv.hostPort, incSrvConnCnt(sv.hostPort))
+	}
+
+	clientConn.SetDeadline(zeroTime)
 	if _, err := clientConn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		sv.Close()
 		return
 	}
-	relaySocks(clientConn, sv)
+	relaySocksWithRetry(clientConn, &url, siteInfo, sv)
+}
+
+func negotiateSocksMethod(clientConn net.Conn) bool {
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(clientConn, header); err != nil {
+		return false
+	}
+	if header[0] != 0x05 || header[1] == 0 {
+		return false
+	}
+	nMethods := int(header[1])
+	methods := make([]byte, nMethods)
+	if _, err := io.ReadFull(clientConn, methods); err != nil {
+		return false
+	}
+
+	needAuth := false
+	if auth.required {
+		var clientIP string
+		if ra := clientConn.RemoteAddr(); ra != nil {
+			host, _, err := net.SplitHostPort(ra.String())
+			if err == nil {
+				clientIP = host
+			} else {
+				clientIP = ra.String()
+			}
+		}
+		if !authIP(clientIP) {
+			needAuth = true
+		}
+	}
+
+	if needAuth {
+		if len(auth.user) == 0 || !bytes.Contains(methods, []byte{0x02}) {
+			clientConn.Write([]byte{0x05, 0xFF})
+			return false
+		}
+		if _, err := clientConn.Write([]byte{0x05, 0x02}); err != nil {
+			return false
+		}
+		return authenticateSocksUserPass(clientConn)
+	}
+
+	if !bytes.Contains(methods, []byte{0x00}) {
+		clientConn.Write([]byte{0x05, 0xFF})
+		return false
+	}
+	if _, err := clientConn.Write([]byte{0x05, 0x00}); err != nil {
+		return false
+	}
+	return true
+}
+
+func authenticateSocksUserPass(clientConn net.Conn) bool {
+	var hdr [2]byte
+	if _, err := io.ReadFull(clientConn, hdr[:]); err != nil {
+		return false
+	}
+	if hdr[0] != 0x01 || hdr[1] == 0 {
+		clientConn.Write([]byte{0x01, 0x01})
+		return false
+	}
+	userBuf := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(clientConn, userBuf); err != nil {
+		return false
+	}
+	var plen [1]byte
+	if _, err := io.ReadFull(clientConn, plen[:]); err != nil {
+		return false
+	}
+	passBuf := make([]byte, int(plen[0]))
+	if _, err := io.ReadFull(clientConn, passBuf); err != nil {
+		return false
+	}
+
+	if !authUserPasswdRaw(string(userBuf), string(passBuf), clientConn.LocalAddr(), clientConn.RemoteAddr()) {
+		clientConn.Write([]byte{0x01, 0x01})
+		return false
+	}
+	if _, err := clientConn.Write([]byte{0x01, 0x00}); err != nil {
+		return false
+	}
+	return true
 }
 
 func readSocksHostPort(conn net.Conn, atyp byte) (string, bool) {
@@ -126,6 +229,9 @@ func readSocksHostPort(conn net.Conn, atyp byte) (string, bool) {
 		}
 		ip := net.IP(addr[0:4])
 		port := binary.BigEndian.Uint16(addr[4:6])
+		if port == 0 {
+			return "", false
+		}
 		return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), true
 	case 0x03:
 		lenBuf := make([]byte, 1)
@@ -139,6 +245,9 @@ func readSocksHostPort(conn net.Conn, atyp byte) (string, bool) {
 		}
 		host := string(domainAndPort[0:domainLen])
 		port := binary.BigEndian.Uint16(domainAndPort[domainLen:])
+		if domainLen == 0 || port == 0 {
+			return "", false
+		}
 		return net.JoinHostPort(host, fmt.Sprintf("%d", port)), true
 	case 0x04:
 		addr := make([]byte, 16+2)
@@ -147,22 +256,166 @@ func readSocksHostPort(conn net.Conn, atyp byte) (string, bool) {
 		}
 		ip := net.IP(addr[0:16])
 		port := binary.BigEndian.Uint16(addr[16:18])
+		if port == 0 {
+			return "", false
+		}
 		return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), true
 	default:
 		return "", false
 	}
 }
 
-func relaySocks(clientConn net.Conn, sv *serverConn) {
+func closeWrite(c net.Conn) bool {
+	type closeWriter interface {
+		CloseWrite() error
+	}
+	if cw, ok := c.(closeWriter); ok {
+		return cw.CloseWrite() == nil
+	}
+	return false
+}
+
+// relaySocksWithRetry mirrors HTTP CONNECT's post-dial GFW detection and
+// buffered ClientHello replay for direct connections when parent proxies exist.
+func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *serverConn) {
+	if !sv.maybeFake() {
+		defer sv.Close()
+		relayBidirectional(clientConn, sv)
+		return
+	}
+
+	var retryBuf bytes.Buffer
+	var partial bool
+	done := make(chan struct{})
+	var srvStopped atomic.Bool
+
+	go func() {
+		defer close(done)
+		copySocksClient2Server(clientConn, sv, &srvStopped, &retryBuf, &partial)
+	}()
+
+	srvErr := copySocksServer2Client(sv, clientConn, url)
+	if isErrRetry(srvErr) {
+		srvStopped.Store(true)
+		// Wake up blocked clientConn.Read immediately instead of 1s polling.
+		_ = clientConn.SetReadDeadline(time.Unix(1, 0))
+		<-done
+		_ = clientConn.SetReadDeadline(zeroTime)
+		sv.Close()
+
+		if !partial && !parentProxy.empty() {
+			if newSrvConn, err := routeConnect(url, siteInfo); err == nil {
+				newSV := newServerConn(newSrvConn, url.HostPort, siteInfo)
+				if debug {
+					debug.Printf("socks5 retry %s via %s %d concurrent connections\n",
+						url.HostPort, newSrvConn, incSrvConnCnt(newSV.hostPort))
+				}
+				defer newSV.Close()
+				if retryBuf.Len() > 0 {
+					if _, err := newSV.Write(retryBuf.Bytes()); err != nil {
+						return
+					}
+				}
+				relayBidirectional(clientConn, newSV)
+				return
+			}
+		}
+		return
+	}
+
+	// Normal end or non-retryable error: half-close client write side, or close
+	// clientConn if half-close isn't supported / error occurred so cli->srv exits.
+	if srvErr != io.EOF || !closeWrite(clientConn) {
+		clientConn.Close()
+	}
+	<-done
+	sv.Close()
+}
+
+func copySocksClient2Server(clientConn net.Conn, sv *serverConn, srvStopped *atomic.Bool, retryBuf *bytes.Buffer, partial *bool) {
+	buf := connectBufPool.Get().([]byte)
+	defer connectBufPool.Put(buf)
+
+	const maxSocksRetryBuf = 2 * httpBufSize
+
+	for {
+		n, err := clientConn.Read(buf)
+		if err != nil {
+			if isErrTimeout(err) && srvStopped.Load() {
+				return
+			}
+			if err == io.EOF {
+				closeWrite(sv.Conn)
+			}
+			return
+		}
+
+		if sv.maybeFake() && !*partial {
+			if retryBuf.Len()+n <= maxSocksRetryBuf {
+				retryBuf.Write(buf[:n])
+			} else {
+				*partial = true
+				retryBuf.Reset()
+			}
+		}
+
+		if _, err := sv.Write(buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+func copySocksServer2Client(sv *serverConn, clientConn net.Conn, url *URL) error {
+	buf := connectBufPool.Get().([]byte)
+	defer connectBufPool.Put(buf)
+
+	total := 0
+	readTimeoutSet := false
+	for {
+		if sv.maybeFake() {
+			sv.setReadTimeout("socks srv->cli")
+			readTimeoutSet = true
+		} else if readTimeoutSet {
+			sv.unsetReadTimeout("socks srv->cli")
+			readTimeoutSet = false
+		}
+
+		n, err := sv.Read(buf)
+		if err != nil {
+			if sv.maybeFake() && maybeBlocked(err) {
+				siteStat.TempBlocked(url)
+				debug.Printf("socks srv->cli blocked site %s detected, err: %v retry\n", url.HostPort, err)
+				return RetryError{err}
+			}
+			return err
+		}
+		total += n
+		if _, werr := clientConn.Write(buf[:n]); werr != nil {
+			return werr
+		}
+		sv.setState(svSendRecvResponse)
+		if total > relayVisitThreshold {
+			sv.updateVisit()
+		}
+	}
+}
+
+func relayBidirectional(clientConn net.Conn, sv *serverConn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		io.Copy(sv, clientConn)
+		if !closeWrite(sv.Conn) {
+			sv.Conn.Close()
+		}
 	}()
 	go func() {
 		defer wg.Done()
 		io.Copy(&visitWriter{Writer: clientConn, sv: sv}, sv)
+		if !closeWrite(clientConn) {
+			clientConn.Close()
+		}
 	}()
 	wg.Wait()
 }

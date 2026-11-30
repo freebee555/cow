@@ -2,7 +2,7 @@ package main
 
 import (
 	"os"
-	"path"
+	"path/filepath"
 )
 
 const (
@@ -15,7 +15,9 @@ const (
 )
 
 func getDefaultRcFile() string {
-	// On windows, put the configuration file in the same directory of cow executable
-	// This is not a reliable way to detect binary directory, but it works for double click and run
-	return path.Join(path.Dir(os.Args[0]), rcFname)
+	// On windows, put the configuration file in the same directory as the cow executable.
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), rcFname)
+	}
+	return filepath.Join(filepath.Dir(os.Args[0]), rcFname)
 }

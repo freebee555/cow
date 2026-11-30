@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [modernized, main, master]
+  pull_request:
+    branches: [modernized, main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l *.go)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Vet
+        run: |
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+      - name: Test with race detector
+        run: go test -race -v ./...
+      - name: Cross-compile builds
+        run: |
+          GOOS=linux GOARCH=amd64 go build -o /tmp/cow-linux-amd64 .
+          GOOS=linux GOARCH=arm64 go build -o /tmp/cow-linux-arm64 .
+          GOOS=darwin GOARCH=amd64 go build -o /tmp/cow-darwin-amd64 .
+          GOOS=darwin GOARCH=arm64 go build -o /tmp/cow-darwin-arm64 .
+          GOOS=windows GOARCH=amd64 go build -o /tmp/cow-windows-amd64.exe .

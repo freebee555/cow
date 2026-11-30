@@ -4,7 +4,7 @@
 package main
 
 import (
-	"path"
+	"path/filepath"
 )
 
 const (
@@ -17,5 +17,5 @@ const (
 )
 
 func getDefaultRcFile() string {
-	return path.Join(path.Join(getUserHomeDir(), ".cow", rcFname))
+	return filepath.Join(getUserHomeDir(), ".cow", rcFname)
 }

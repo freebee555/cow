@@ -5,12 +5,16 @@ import (
 )
 
 func TestParseListen(t *testing.T) {
+	origListen := listenProxy
+	defer func() { listenProxy = origListen }()
+	listenProxy = nil
+
 	parser := configParser{}
 	parser.ParseListen("http://127.0.0.1:8888")
 
 	hp, ok := listenProxy[0].(*httpProxy)
 	if !ok {
-		t.Error("listen http proxy type wrong")
+		t.Fatal("listen http proxy type wrong")
 	}
 	if hp.addr != "127.0.0.1:8888" {
 		t.Error("listen http server address parse error")
@@ -18,12 +22,33 @@ func TestParseListen(t *testing.T) {
 
 	parser.ParseListen("http://127.0.0.1:8888 1.2.3.4:5678")
 	hp, ok = listenProxy[1].(*httpProxy)
-	if hp.addrInPAC != "1.2.3.4:5678" {
+	if !ok || hp.addrInPAC != "1.2.3.4:5678" {
 		t.Error("listen http addrInPAC parse error")
+	}
+
+	parser.ParseListen("socks5://127.0.0.1:1080")
+	sp, ok := listenProxy[2].(*socksProxy)
+	if !ok {
+		t.Fatal("listen socks5 proxy type wrong")
+	}
+	if sp.addr != "127.0.0.1:1080" {
+		t.Errorf("listen socks5 addr = %q, want 127.0.0.1:1080", sp.addr)
+	}
+
+	parser.ParseListen("mixed://127.0.0.1:7777 1.2.3.4:5678")
+	mp, ok := listenProxy[3].(*mixedProxy)
+	if !ok {
+		t.Fatal("listen mixed proxy type wrong")
+	}
+	if mp.Addr() != "127.0.0.1:7777" || mp.hp.addrInPAC != "1.2.3.4:5678" {
+		t.Errorf("listen mixed parsed = (%q, %q)", mp.Addr(), mp.hp.addrInPAC)
 	}
 }
 
 func TestTunnelAllowedPort(t *testing.T) {
+	origConfig := config
+	defer func() { config = origConfig }()
+
 	initConfig("")
 	parser := configParser{}
 	parser.ParseTunnelAllowedPort("1, 2, 3, 4, 5")
@@ -54,6 +79,10 @@ func TestTunnelAllowedPort(t *testing.T) {
 }
 
 func TestParseProxy(t *testing.T) {
+	origParent := parentProxy
+	defer func() { parentProxy = origParent }()
+	parentProxy = &backupParentPool{}
+
 	pool, ok := parentProxy.(*backupParentPool)
 	if !ok {
 		t.Fatal("parentPool by default should be backup pool")
@@ -68,7 +97,17 @@ func TestParseProxy(t *testing.T) {
 	if !ok {
 		t.Fatal("socks proxy parsed not as socksParent")
 	}
-	if sp.server != "127.0.0.1:1080" {
+	if sp.server != "127.0.0.1:1080" || sp.user != "" || sp.passwd != "" {
 		t.Error("socks server address wrong, got:", sp.server)
+	}
+
+	parser.ParseProxy("socks5://alice:p@ss:word@127.0.0.1:1081")
+	cnt++
+	sp, ok = pool.parent[cnt].ParentProxy.(*socksParent)
+	if !ok {
+		t.Fatal("socks auth proxy parsed not as socksParent")
+	}
+	if sp.server != "127.0.0.1:1081" || sp.user != "alice" || sp.passwd != "p@ss:word" {
+		t.Errorf("socks auth parse got (%q, %q, %q)", sp.server, sp.user, sp.passwd)
 	}
 }

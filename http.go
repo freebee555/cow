@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,7 +62,7 @@ type Request struct {
 	Header
 	isConnect bool
 	partial   bool // whether contains only partial request data
-	state     rqState
+	state     int32
 	tryCnt    byte
 }
 
@@ -117,12 +118,20 @@ func (r *Request) tooManyRetry() bool {
 	return r.tryCnt > 3
 }
 
+func (r *Request) getState() rqState {
+	return rqState(atomic.LoadInt32(&r.state))
+}
+
+func (r *Request) setState(s rqState) {
+	atomic.StoreInt32(&r.state, int32(s))
+}
+
 func (r *Request) responseNotSent() bool {
-	return r.state <= rsSent
+	return r.getState() <= rsSent
 }
 
 func (r *Request) hasSent() bool {
-	return r.state >= rsSent
+	return r.getState() >= rsSent
 }
 
 func (r *Request) releaseBuf() {
@@ -244,9 +253,9 @@ func (url *URL) ParseHostPort(hostPort string) {
 	if err != nil {
 		// Add default 80 and split again. If there's still error this time,
 		// it's not because lack of port number.
-		host = hostPort
+		host = strings.TrimSuffix(strings.TrimPrefix(hostPort, "["), "]")
 		port = "80"
-		hostPort = net.JoinHostPort(hostPort, port)
+		hostPort = net.JoinHostPort(host, port)
 	}
 
 	url.Host = host
@@ -264,6 +273,9 @@ func ParseRequestURI(rawurl string) (*URL, error) {
 }
 
 func ParseRequestURIBytes(rawurl []byte) (*URL, error) {
+	if len(rawurl) == 0 {
+		return nil, errors.New("empty request URI")
+	}
 	if rawurl[0] == '/' {
 		return &URL{Path: string(rawurl)}, nil
 	}
@@ -297,7 +309,7 @@ func ParseRequestURIBytes(rawurl []byte) (*URL, error) {
 	// e.g. google.com:80 and google.com:443 should use different connections.
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil { // missing port
-		host = hostport
+		host = strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
 		if len(scheme) == 4 {
 			hostport = net.JoinHostPort(host, "80")
 			port = "80"
@@ -383,9 +395,19 @@ func (h *Header) parseConnection(s []byte) error {
 	return nil
 }
 
-func (h *Header) parseContentLength(s []byte) (err error) {
-	h.ContLen, err = ParseIntFromBytes(s, 10)
-	return err
+func (h *Header) parseContentLength(s []byte) error {
+	n, err := ParseIntFromBytes(s, 10)
+	if err != nil {
+		return err
+	}
+	if n < 0 {
+		return fmt.Errorf("negative content-length: %d", n)
+	}
+	if h.ContLen >= 0 && h.ContLen != n {
+		return fmt.Errorf("conflicting content-length headers: %d vs %d", h.ContLen, n)
+	}
+	h.ContLen = n
+	return nil
 }
 
 func (h *Header) parseHost(s []byte) (err error) {
@@ -590,14 +612,9 @@ func parseRequest(c *clientConn, r *Request) (err error) {
 		}
 		return err
 	}
-	c.unsetReadTimeout("parseRequest")
 	// debug.Printf("Request line %s", s)
 
 	r.reset()
-	if config.saveReqLine {
-		r.raw.Write(s)
-		r.reqLnStart = len(s)
-	}
 
 	var f [][]byte
 	// Tolerate with multiple spaces and '\t' is achieved by FieldsN.
@@ -615,7 +632,7 @@ func parseRequest(c *clientConn, r *Request) (err error) {
 	r.Header.Host = r.URL.HostPort // If Header.Host is set, parseHost will just return.
 	if r.Method == "CONNECT" {
 		r.isConnect = true
-		if bool(dbgRq) && verbose && !config.saveReqLine {
+		if bool(dbgRq) && verbose {
 			r.raw.Write(s)
 		}
 	} else {
@@ -623,10 +640,18 @@ func parseRequest(c *clientConn, r *Request) (err error) {
 	}
 	r.headStart = r.raw.Len()
 
-	// Read request header.
+	// Read request header while read timeout is still active (Slowloris protection).
 	if err = r.parseHeader(reader, r.raw, r.URL); err != nil {
+		if isErrTimeout(err) {
+			return errClientTimeout
+		}
 		errl.Printf("parse request header: %v %s\n%s", err, r, r.Verbose())
 		return err
+	}
+	c.unsetReadTimeout("parseRequest")
+
+	if r.Chunking && r.ContLen >= 0 {
+		return errors.New("request has both Transfer-Encoding and Content-Length")
 	}
 	if r.Chunking {
 		r.raw.WriteString(fullHeaderTransferEncoding)
@@ -670,9 +695,6 @@ func parseResponse(sv *serverConn, r *Request, rp *Response) (err error) {
 		// is caused by GFW.
 		return err
 	}
-	if sv.maybeFake() {
-		sv.unsetReadTimeout("parseResponse")
-	}
 	// debug.Printf("Response line %s", s)
 
 	// response status line parsing
@@ -692,7 +714,7 @@ func parseResponse(sv *serverConn, r *Request, rp *Response) (err error) {
 	}
 
 	proto := f[0]
-	if !bytes.Equal(proto[0:7], []byte("HTTP/1.")) {
+	if len(proto) != 8 || !bytes.Equal(proto[0:7], []byte("HTTP/1.")) {
 		return fmt.Errorf("invalid response status line: %s request %v", string(f[0]), r)
 	}
 	if proto[7] == '1' {
@@ -708,6 +730,12 @@ func parseResponse(sv *serverConn, r *Request, rp *Response) (err error) {
 	if err = rp.parseHeader(reader, rp.raw, r.URL); err != nil {
 		errl.Printf("parse response header: %v %s\n%s", err, r, rp.Verbose())
 		return err
+	}
+	if sv.maybeFake() {
+		sv.unsetReadTimeout("parseResponse")
+	}
+	if rp.Chunking && rp.ContLen >= 0 {
+		return errors.New("response has both Transfer-Encoding and Content-Length")
 	}
 
 	//Check for http error code from config file

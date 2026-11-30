@@ -43,6 +43,7 @@ func main() {
 	initAuth()
 	initSiteStat()
 	initPAC() // initPAC uses siteStat, so must init after site stat
+	go watchRuleFiles(quit)
 
 	initStat()
 
@@ -74,6 +75,7 @@ func main() {
 	}
 
 	wg.Wait()
+	connPool.CloseAll()
 
 	if relaunch {
 		info.Println("Relunching cow...")

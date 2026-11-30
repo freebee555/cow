@@ -6,22 +6,13 @@ package main
 import (
 	"errors"
 	"net"
-	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
 func isErrConnReset(err error) bool {
-	var ne *net.OpError
-	if errors.As(err, &ne) {
-		return strings.Contains(ne.Err.Error(), unix.ECONNRESET.Error())
-	}
-	return false
-}
-
-func isDNSError(err error) bool {
-	var dnsErr *net.DNSError
-	return errors.As(err, &dnsErr)
+	return errors.Is(err, unix.ECONNRESET) || errors.Is(err, syscall.ECONNRESET)
 }
 
 func isErrOpWrite(err error) bool {
@@ -41,8 +32,8 @@ func isErrOpRead(err error) bool {
 }
 
 func isErrTooManyOpenFd(err error) bool {
-	var ne *net.OpError
-	if errors.As(err, &ne) && (ne.Err == unix.EMFILE || ne.Err == unix.ENFILE) {
+	if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) ||
+		errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
 		errl.Println("too many open fd")
 		return true
 	}

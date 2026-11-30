@@ -1,9 +1,13 @@
 *.sublime*
+cow
+cow_new
+cow.exe
 cow-proxy
 bin
 .gocache
 .gomodcache
 dist/
+thoughts/
 cow-new
 cow-new.exe
 cow.1

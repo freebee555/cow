@@ -1,12 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
+	"io"
 	"strings"
 	"testing"
-
-	"bufio"
 )
 
 func TestASCIIToUpper(t *testing.T) {
@@ -191,7 +191,7 @@ func TestCopyN(t *testing.T) {
 		src := bufio.NewReader(strings.NewReader(testStr))
 		dst := new(bytes.Buffer)
 
-		err := copyN(dst, src, len(testStr), step)
+		err := copyN(dst, src, int64(len(testStr)), step)
 		if err != nil {
 			t.Error("unexpected err:", err)
 			break
@@ -199,6 +199,18 @@ func TestCopyN(t *testing.T) {
 		if dst.String() != testStr {
 			t.Errorf("step %d want %q, got: %q\n", step, testStr, dst.Bytes())
 		}
+	}
+}
+
+func TestCopyNTruncatedNoZeroPadding(t *testing.T) {
+	src := bufio.NewReader(strings.NewReader("abc"))
+	var dst bytes.Buffer
+	err := copyN(&dst, src, 10, 8)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF on truncated stream, got %v", err)
+	}
+	if dst.String() != "abc" {
+		t.Fatalf("got %q (len=%d), want %q without zero padding", dst.String(), dst.Len(), "abc")
 	}
 }
 
@@ -260,6 +272,10 @@ func TestHost2Domain(t *testing.T) {
 		{"10.2.1.1", ""},
 		{"123.45.67.89", "123.45.67.89"},
 		{"172.65.43.21", "172.65.43.21"},
+		{"::1", ""},
+		{"fe80::1", ""},
+		{"fc00::1", ""},
+		{"2001:4860:4860::8888", "2001:4860:4860::8888"},
 	}
 
 	for _, td := range testData {
@@ -288,6 +304,10 @@ func TestHostIsIP(t *testing.T) {
 		{"foo.com", false, false},
 		{"www.foo.com", false, false},
 		{"www.bar.foo.com", false, false},
+		{"::1", true, true},
+		{"fe80::1", true, true},
+		{"fd12:3456:789a::1", true, true},
+		{"2001:4860:4860::8888", true, false},
 	}
 
 	for _, td := range testData {

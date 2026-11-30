@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -17,7 +17,8 @@ import (
 const (
 	version               = "0.11.0"
 	defaultListenAddr     = "127.0.0.1:7777"
-	defaultEstimateTarget = "example.com"
+	defaultEstimateTarget = "connect.rom.miui.com/generate_204"
+	defaultRaceDelay      = 500 * time.Millisecond
 )
 
 // allow the same tunnel ports as polipo
@@ -46,6 +47,7 @@ type Config struct {
 	// advanced options
 	DialTimeout time.Duration
 	ReadTimeout time.Duration
+	RaceDelay   time.Duration
 
 	Core         int
 	DetectSSLErr bool
@@ -61,9 +63,6 @@ type Config struct {
 	PrintVer        bool
 	EstimateTimeout bool   // Whether to run estimateTimeout().
 	EstimateTarget  string // Timeout estimate target site.
-
-	// not config option
-	saveReqLine bool // for http and cow parent, should save request line from client
 }
 
 var config Config
@@ -74,10 +73,10 @@ func printVersion() {
 }
 
 func initConfig(rcFile string) {
-	config.dir = path.Dir(rcFile)
-	config.BlockedFile = path.Join(config.dir, blockedFname)
-	config.DirectFile = path.Join(config.dir, directFname)
-	config.StatFile = path.Join(config.dir, statFname)
+	config.dir = filepath.Dir(rcFile)
+	config.BlockedFile = filepath.Join(config.dir, blockedFname)
+	config.DirectFile = filepath.Join(config.dir, directFname)
+	config.StatFile = filepath.Join(config.dir, statFname)
 
 	config.DetectSSLErr = false
 	config.AlwaysProxy = false
@@ -85,6 +84,7 @@ func initConfig(rcFile string) {
 	config.AuthTimeout = 2 * time.Hour
 	config.DialTimeout = defaultDialTimeout
 	config.ReadTimeout = defaultReadTimeout
+	config.RaceDelay = defaultRaceDelay
 
 	config.TunnelAllowedPort = make(map[string]bool)
 	for _, port := range defaultTunnelAllowedPort {
@@ -110,6 +110,10 @@ func parseCmdLineConfig() *Config {
 	flag.BoolVar(&c.EstimateTimeout, "estimate", true, "enable/disable estimate timeout")
 
 	flag.Parse()
+
+	if c.PrintVer {
+		return &c
+	}
 
 	if c.RcFile == "" {
 		c.RcFile = getDefaultRcFile()
@@ -173,10 +177,29 @@ func isUserPasswdValid(val string) bool {
 type proxyParser struct{}
 
 func (p proxyParser) ProxySocks5(val string) {
-	if err := checkServerAddr(val); err != nil {
+	var user, passwd, addr string
+	if idx := strings.LastIndex(val, "@"); idx != -1 {
+		creds := val[:idx]
+		addr = val[idx+1:]
+		parts := strings.SplitN(creds, ":", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			Fatal("parent socks5 credentials must be user:password")
+		}
+		if len(parts[0]) > 255 || len(parts[1]) > 255 {
+			Fatal("parent socks5 username/password too long (max 255 bytes)")
+		}
+		user, passwd = parts[0], parts[1]
+	} else {
+		addr = val
+	}
+	if err := checkServerAddr(addr); err != nil {
 		Fatal("parent socks server", err)
 	}
-	parentProxy.add(newSocksParent(val))
+	if user != "" {
+		parentProxy.add(newSocksParentWithAuth(addr, user, passwd))
+	} else {
+		parentProxy.add(newSocksParent(addr))
+	}
 }
 
 // listenParser provides functions to parse different types of listen addresses
@@ -187,6 +210,9 @@ func (lp listenParser) ListenHttp(val string) {
 		return
 	}
 	arr := strings.Fields(val)
+	if len(arr) == 0 {
+		Fatal("empty listen = http:// address")
+	}
 	if len(arr) > 2 {
 		Fatal("too many fields in listen = http://", val)
 	}
@@ -208,6 +234,9 @@ func (lp listenParser) ListenSocks5(val string) {
 		return
 	}
 	arr := strings.Fields(val)
+	if len(arr) == 0 {
+		Fatal("empty listen = socks5:// address")
+	}
 	if len(arr) > 1 {
 		Fatal("too many fields in listen = socks5://", val)
 	}
@@ -219,6 +248,30 @@ func (lp listenParser) ListenSocks5(val string) {
 	addListenProxy(newSocksProxy(addr))
 }
 
+func (lp listenParser) ListenMixed(val string) {
+	if cmdHasListenAddr {
+		return
+	}
+	arr := strings.Fields(val)
+	if len(arr) == 0 {
+		Fatal("empty listen = mixed:// address")
+	}
+	if len(arr) > 2 {
+		Fatal("too many fields in listen = mixed://", val)
+	}
+
+	var addr, addrInPAC string
+	addr = arr[0]
+	if len(arr) == 2 {
+		addrInPAC = arr[1]
+	}
+
+	if err := checkServerAddr(addr); err != nil {
+		Fatal("listen mixed server", err)
+	}
+	addListenProxy(newMixedProxy(addr, addrInPAC))
+}
+
 // configParser provides functions to parse options in config file.
 type configParser struct{}
 
@@ -227,7 +280,7 @@ func (p configParser) ParseProxy(val string) {
 	zeroMethod := reflect.Value{}
 
 	arr := strings.Split(val, "://")
-	if len(arr) != 2 {
+	if len(arr) != 2 || arr[0] == "" {
 		Fatal("proxy has no protocol specified:", val)
 	}
 	protocol := arr[0]
@@ -259,6 +312,9 @@ func (p configParser) ParseListen(val string) {
 		protocol = arr[0]
 		server = arr[1]
 	}
+	if protocol == "" {
+		Fatal("listen has no protocol specified:", val)
+	}
 
 	methodName := "Listen" + strings.ToUpper(protocol[0:1]) + protocol[1:]
 	method := parser.MethodByName(methodName)
@@ -280,6 +336,9 @@ func (p configParser) ParseAddrInPAC(val string) {
 		if s == "" {
 			continue
 		}
+		if i >= len(listenProxy) {
+			Fatal("addrInPAC specified before or with more entries than listen")
+		}
 		s = strings.TrimSpace(s)
 		host, _, err := net.SplitHostPort(s)
 		if err != nil {
@@ -288,10 +347,13 @@ func (p configParser) ParseAddrInPAC(val string) {
 		if host == "0.0.0.0" {
 			Fatal("can't use 0.0.0.0 as proxy address in PAC")
 		}
-		if hp, ok := listenProxy[i].(*httpProxy); ok {
-			hp.addrInPAC = s
-		} else {
-			Fatal("can't specify address in PAC for non http proxy")
+		switch lp := listenProxy[i].(type) {
+		case *httpProxy:
+			lp.addrInPAC = s
+		case *mixedProxy:
+			lp.hp.addrInPAC = s
+		default:
+			Fatal("can't specify address in PAC for non http/mixed proxy")
 		}
 	}
 }
@@ -346,6 +408,7 @@ func (p configParser) ParseUserPasswd(val string) {
 }
 
 func (p configParser) ParseUserPasswdFile(val string) {
+	val = expandTilde(val)
 	err := isFileExists(val)
 	if err != nil {
 		Fatal("userPasswdFile:", err)
@@ -375,6 +438,10 @@ func (p configParser) ParseReadTimeout(val string) {
 
 func (p configParser) ParseDialTimeout(val string) {
 	config.DialTimeout = parseDuration(val, "dialTimeout")
+}
+
+func (p configParser) ParseRaceDelay(val string) {
+	config.RaceDelay = parseDuration(val, "raceDelay")
 }
 
 func (p configParser) ParseDetectSSLErr(val string) {
@@ -417,14 +484,16 @@ func parseConfig(rc string, override *Config) {
 			Fatal("config syntax error on line", n)
 		}
 		key, val := strings.TrimSpace(v[0]), strings.TrimSpace(v[1])
+		if key == "" {
+			Fatal("empty option key on line", n)
+		}
 
 		methodName := "Parse" + strings.ToUpper(key[0:1]) + key[1:]
 		method := parser.MethodByName(methodName)
 		if method == zeroMethod {
 			Fatalf("no such option \"%s\"\n", key)
 		}
-		// for backward compatibility, allow empty string in shadowMethod and logFile
-		if val == "" && key != "shadowMethod" && key != "logFile" {
+		if val == "" && key != "logFile" {
 			Fatalf("empty %s, please comment or remove unused option\n", key)
 		}
 		args := []reflect.Value{reflect.ValueOf(val)}
@@ -477,12 +546,12 @@ func upgradeConfig(rc string, lines []string) {
 			if !ok {
 				panic("initial parent pool should be backup pool")
 			}
-			parent := backPool.parent[proxyId]
+			parent := &backPool.parent[proxyId]
 			proxyId++
 			w.WriteString(parent.genConfig() + newLine)
 			// comment out original
 			w.WriteString("#" + line + newLine)
-		case "httpUserPasswd", "shadowPasswd", "shadowMethod", "addrInPAC":
+		case "addrInPAC":
 			// just comment out
 			w.WriteString("#" + line + newLine)
 		case "proxy":

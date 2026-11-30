@@ -8,6 +8,9 @@ import (
 	"math/rand"
 	"net"
 	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
 )
 
 // Interface that all types of parent proxies should support.
@@ -22,8 +25,9 @@ type ParentPool interface {
 	add(ParentProxy)
 	empty() bool
 	// Select a proxy from the pool and connect. May try several proxies until
-	// one that succees, return nil and error if all parent proxies fail.
+	// one that succeeds, return nil and error if all parent proxies fail.
 	connect(*URL) (net.Conn, error)
+	resetFailures()
 }
 
 // Init parentProxy to be backup pool. So config parsing have a pool to add
@@ -45,9 +49,9 @@ func initParentPool() {
 }
 
 func printParentProxy(parent []ParentWithFail) {
-	debug.Println("avaiable parent proxies:")
-	for _, pp := range parent {
-		switch pc := pp.ParentProxy.(type) {
+	debug.Println("available parent proxies:")
+	for i := range parent {
+		switch pc := parent[i].ParentProxy.(type) {
 		case *socksParent:
 			debug.Println("\tsocks parent: ", pc.server)
 		}
@@ -56,7 +60,7 @@ func printParentProxy(parent []ParentWithFail) {
 
 type ParentWithFail struct {
 	ParentProxy
-	fail int
+	fail atomic.Int32
 }
 
 // Backup load balance strategy:
@@ -70,23 +74,34 @@ func (pp *backupParentPool) empty() bool {
 }
 
 func (pp *backupParentPool) add(parent ParentProxy) {
-	pp.parent = append(pp.parent, ParentWithFail{parent, 0})
+	pp.parent = append(pp.parent, ParentWithFail{ParentProxy: parent})
 }
 
 func (pp *backupParentPool) connect(url *URL) (srvconn net.Conn, err error) {
 	return connectInOrder(url, pp.parent, 0)
 }
 
+func (pp *backupParentPool) resetFailures() {
+	for i := range pp.parent {
+		pp.parent[i].fail.Store(0)
+	}
+}
+
 func (parent *ParentWithFail) connect(url *URL) (srvconn net.Conn, err error) {
 	const maxFailCnt = 30
 	srvconn, err = parent.ParentProxy.connect(url)
 	if err != nil {
-		if parent.fail < maxFailCnt && !networkBad() {
-			parent.fail++
+		if !networkBad() {
+			for {
+				cur := parent.fail.Load()
+				if cur >= maxFailCnt || parent.fail.CompareAndSwap(cur, cur+1) {
+					break
+				}
+			}
 		}
 		return
 	}
-	parent.fail = 0
+	parent.fail.Store(0)
 	return
 }
 
@@ -103,7 +118,8 @@ func connectInOrder(url *URL, pp []ParentWithFail, start int) (srvconn net.Conn,
 		proxyId := (start + i) % nproxy
 		parent := &pp[proxyId]
 		// skip failed server, but try it with some probability
-		if parent.fail > 0 && rand.Intn(parent.fail+baseFailCnt) != 0 {
+		failCnt := int(parent.fail.Load())
+		if failCnt > 0 && rand.Intn(failCnt+baseFailCnt) != 0 {
 			skipped = append(skipped, proxyId)
 			continue
 		}
@@ -136,15 +152,16 @@ var socksError = [...]string{
 
 var socksProtocolErr = errors.New("socks protocol error")
 
-var socksMsgVerMethodSelection = []byte{
-	0x5, // version 5
-	1,   // n method
-	0,   // no authorization required
-}
+var (
+	socksMsgVerMethodNoAuth   = []byte{0x05, 0x01, 0x00}
+	socksMsgVerMethodUserPass = []byte{0x05, 0x02, 0x00, 0x02}
+)
 
 // socks5 parent proxy
 type socksParent struct {
 	server string
+	user   string
+	passwd string
 }
 
 type socksConn struct {
@@ -156,8 +173,19 @@ func (s socksConn) String() string {
 	return "socks proxy " + s.parent.server
 }
 
+func (s socksConn) CloseWrite() error {
+	if cw, ok := s.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.New("CloseWrite not supported")
+}
+
 func newSocksParent(server string) *socksParent {
-	return &socksParent{server}
+	return &socksParent{server: server}
+}
+
+func newSocksParentWithAuth(server, user, passwd string) *socksParent {
+	return &socksParent{server: server, user: user, passwd: passwd}
 }
 
 func (sp *socksParent) getServer() string {
@@ -165,102 +193,200 @@ func (sp *socksParent) getServer() string {
 }
 
 func (sp *socksParent) genConfig() string {
+	if sp.user != "" {
+		return fmt.Sprintf("proxy = socks5://%s:%s@%s", sp.user, sp.passwd, sp.server)
+	}
 	return fmt.Sprintf("proxy = socks5://%s", sp.server)
 }
 
 func (sp *socksParent) connect(url *URL) (net.Conn, error) {
-	c, err := net.Dial("tcp", sp.server)
+	dialTO := getDialTimeout()
+	if dialTO < defaultDialTimeout {
+		dialTO = defaultDialTimeout
+	}
+	c, err := net.DialTimeout("tcp", sp.server, dialTO)
 	if err != nil {
 		errl.Printf("can't connect to socks parent %s for %s: %v\n",
 			sp.server, url.HostPort, err)
 		return nil, err
 	}
-	hasErr := false
-	defer func() {
-		if hasErr {
-			c.Close()
-		}
-	}()
 
-	var n int
-	if n, err = c.Write(socksMsgVerMethodSelection); n != 3 || err != nil {
-		errl.Printf("sending ver/method selection msg %v n = %v\n", err, n)
-		hasErr = true
+	readTO := getReadTimeout()
+	if readTO < defaultReadTimeout {
+		readTO = defaultReadTimeout
+	}
+	if err := c.SetDeadline(time.Now().Add(readTO)); err != nil {
+		c.Close()
 		return nil, err
 	}
 
-	// version/method selection
-	repBuf := make([]byte, 2)
-	_, err = io.ReadFull(c, repBuf)
-	if err != nil {
-		errl.Printf("read ver/method selection error %v\n", err)
-		hasErr = true
-		return nil, err
-	}
-	if repBuf[0] != 5 || repBuf[1] != 0 {
-		errl.Printf("socks ver/method selection reply error ver %d method %d",
-			repBuf[0], repBuf[1])
-		hasErr = true
-		return nil, err
-	}
-	// debug.Println("Socks version selection done")
-
-	// send connect request
-	host := url.Host
-	port, err := strconv.Atoi(url.Port)
-	if err != nil {
-		errl.Printf("should not happen, port error %v\n", port)
-		hasErr = true
+	if err := socksParentHandshake(c, sp, url); err != nil {
+		c.Close()
 		return nil, err
 	}
 
-	hostLen := len(host)
-	bufLen := 5 + hostLen + 2 // last 2 is port
-	reqBuf := make([]byte, bufLen)
-	reqBuf[0] = 5 // version 5
-	reqBuf[1] = 1 // cmd: connect
-	// reqBuf[2] = 0 // rsv: set to 0 when initializing
-	reqBuf[3] = 3 // atyp: domain name
-	reqBuf[4] = byte(hostLen)
-	copy(reqBuf[5:], host)
-	binary.BigEndian.PutUint16(reqBuf[5+hostLen:5+hostLen+2], uint16(port))
-
-	if n, err = c.Write(reqBuf); err != nil || n != bufLen {
-		errl.Printf("send socks request err %v n %d\n", err, n)
-		hasErr = true
+	if err := c.SetDeadline(zeroTime); err != nil {
+		c.Close()
 		return nil, err
 	}
-
-	// I'm not clear why the buffer is fixed at 10. The rfc document does not say this.
-	// Polipo set this to 10 and I also observed the reply is always 10.
-	replyBuf := make([]byte, 10)
-	if n, err = c.Read(replyBuf); err != nil {
-		// Seems that socks server will close connection if it can't find host
-		if err != io.EOF {
-			errl.Printf("read socks reply err %v n %d\n", err, n)
-		}
-		hasErr = true
-		return nil, errors.New("connection failed (by socks server " + sp.server + "). No such host?")
-	}
-	// debug.Printf("Socks reply length %d\n", n)
-
-	if replyBuf[0] != 5 {
-		errl.Printf("socks reply connect %s VER %d not supported\n", url.HostPort, replyBuf[0])
-		hasErr = true
-		return nil, socksProtocolErr
-	}
-	if replyBuf[1] != 0 {
-		errl.Printf("socks reply connect %s error %s\n", url.HostPort, socksError[replyBuf[1]])
-		hasErr = true
-		return nil, socksProtocolErr
-	}
-	if replyBuf[3] != 1 {
-		errl.Printf("socks reply connect %s ATYP %d\n", url.HostPort, replyBuf[3])
-		hasErr = true
-		return nil, socksProtocolErr
-	}
-
 	debug.Println("connected to:", url.HostPort, "via socks server:", sp.server)
-	// Now the socket can be used to pass data.
 	return socksConn{c, sp}, nil
+}
+
+func socksParentHandshake(c net.Conn, sp *socksParent, url *URL) error {
+	methodMsg := socksMsgVerMethodNoAuth
+	if sp.user != "" {
+		methodMsg = socksMsgVerMethodUserPass
+	}
+	if _, err := c.Write(methodMsg); err != nil {
+		errl.Printf("sending ver/method selection msg %v\n", err)
+		return err
+	}
+
+	var repBuf [2]byte
+	if _, err := io.ReadFull(c, repBuf[:]); err != nil {
+		errl.Printf("read ver/method selection error %v\n", err)
+		return err
+	}
+	if repBuf[0] != 5 {
+		errl.Printf("socks ver/method selection reply error ver %d method %d\n",
+			repBuf[0], repBuf[1])
+		return socksProtocolErr
+	}
+	switch repBuf[1] {
+	case 0x00:
+		// No authentication required
+	case 0x02:
+		if sp.user == "" {
+			return socksProtocolErr
+		}
+		if err := socksParentAuth(c, sp.user, sp.passwd); err != nil {
+			return err
+		}
+	default:
+		errl.Printf("socks ver/method selection reply error ver %d method %d\n",
+			repBuf[0], repBuf[1])
+		return socksProtocolErr
+	}
+
+	// Build and send CONNECT request
+	port, err := strconv.Atoi(url.Port)
+	if err != nil || port <= 0 || port > 65535 {
+		return fmt.Errorf("invalid target port %q", url.Port)
+	}
+
+	reqBuf, err := buildSocksConnectReq(url.Host, uint16(port))
+	if err != nil {
+		return err
+	}
+	if _, err := c.Write(reqBuf); err != nil {
+		errl.Printf("send socks request err %v\n", err)
+		return err
+	}
+
+	// Read RFC 1928 variable-length reply: VER(1) + REP(1) + RSV(1) + ATYP(1) + BND.ADDR + BND.PORT(2)
+	var hdr [4]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		if err != io.EOF {
+			errl.Printf("read socks reply err %v\n", err)
+		}
+		return fmt.Errorf("connection failed (by socks server %s): %w", sp.server, err)
+	}
+	if hdr[0] != 5 {
+		errl.Printf("socks reply connect %s VER %d not supported\n", url.HostPort, hdr[0])
+		return socksProtocolErr
+	}
+	if hdr[1] != 0 {
+		msg := "unknown error"
+		if int(hdr[1]) < len(socksError) && socksError[hdr[1]] != "" {
+			msg = socksError[hdr[1]]
+		}
+		errl.Printf("socks reply connect %s error %d (%s)\n", url.HostPort, hdr[1], msg)
+		return fmt.Errorf("socks connect failed: %s (code %d)", msg, hdr[1])
+	}
+
+	switch hdr[3] {
+	case 0x01:
+		var rest [4 + 2]byte
+		if _, err := io.ReadFull(c, rest[:]); err != nil {
+			return err
+		}
+	case 0x03:
+		var lenBuf [1]byte
+		if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+			return err
+		}
+		rest := make([]byte, int(lenBuf[0])+2)
+		if _, err := io.ReadFull(c, rest); err != nil {
+			return err
+		}
+	case 0x04:
+		var rest [16 + 2]byte
+		if _, err := io.ReadFull(c, rest[:]); err != nil {
+			return err
+		}
+	default:
+		errl.Printf("socks reply connect %s unsupported ATYP %d\n", url.HostPort, hdr[3])
+		return socksProtocolErr
+	}
+	return nil
+}
+
+func socksParentAuth(c net.Conn, user, passwd string) error {
+	if len(user) == 0 || len(user) > 255 || len(passwd) > 255 {
+		return errors.New("socks5 auth: invalid credential length")
+	}
+	buf := make([]byte, 3+len(user)+len(passwd))
+	buf[0] = 0x01
+	buf[1] = byte(len(user))
+	copy(buf[2:], user)
+	buf[2+len(user)] = byte(len(passwd))
+	copy(buf[3+len(user):], passwd)
+
+	if _, err := c.Write(buf); err != nil {
+		return err
+	}
+	var resp [2]byte
+	if _, err := io.ReadFull(c, resp[:]); err != nil {
+		return err
+	}
+	if resp[0] != 0x01 || resp[1] != 0x00 {
+		return errors.New("socks5 parent authentication failed")
+	}
+	return nil
+}
+
+func buildSocksConnectReq(host string, port uint16) ([]byte, error) {
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if ip := net.ParseIP(trimmed); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			req := make([]byte, 4+4+2)
+			req[0] = 0x05
+			req[1] = 0x01
+			req[3] = 0x01
+			copy(req[4:8], ip4)
+			binary.BigEndian.PutUint16(req[8:10], port)
+			return req, nil
+		}
+		ip16 := ip.To16()
+		req := make([]byte, 4+16+2)
+		req[0] = 0x05
+		req[1] = 0x01
+		req[3] = 0x04
+		copy(req[4:20], ip16)
+		binary.BigEndian.PutUint16(req[20:22], port)
+		return req, nil
+	}
+
+	if len(host) == 0 || len(host) > 255 {
+		return nil, fmt.Errorf("socks5 target host length %d out of range", len(host))
+	}
+	req := make([]byte, 5+len(host)+2)
+	req[0] = 0x05
+	req[1] = 0x01
+	req[3] = 0x03
+	req[4] = byte(len(host))
+	copy(req[5:], host)
+	binary.BigEndian.PutUint16(req[5+len(host):], port)
+	return req, nil
 }

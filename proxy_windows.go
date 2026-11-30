@@ -3,25 +3,20 @@ package main
 import (
 	"errors"
 	"net"
-	"strings"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 )
 
 func isErrConnReset(err error) bool {
-	if ne, ok := err.(*net.OpError); ok {
-		if errno, enok := ne.Err.(windows.Errno); enok {
-			return errno == 64 || errno == 10054
-		}
+	if errors.Is(err, windows.WSAECONNRESET) || errors.Is(err, windows.ERROR_NETNAME_DELETED) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno == 64 || errno == 10054
 	}
 	return false
-}
-
-func isDNSError(err error) bool {
-	errMsg := err.Error()
-	return strings.Contains(errMsg, "No such host") ||
-		strings.Contains(errMsg, "GetAddrInfoW") ||
-		strings.Contains(errMsg, "dial tcp")
 }
 
 func isErrOpWrite(err error) bool {
@@ -29,7 +24,7 @@ func isErrOpWrite(err error) bool {
 	if !errors.As(err, &ne) {
 		return false
 	}
-	return ne.Op == "WSASend"
+	return ne.Op == "write" || ne.Op == "WSASend"
 }
 
 func isErrOpRead(err error) bool {
@@ -37,10 +32,9 @@ func isErrOpRead(err error) bool {
 	if !errors.As(err, &ne) {
 		return false
 	}
-	return ne.Op == "WSARecv"
+	return ne.Op == "read" || ne.Op == "WSARecv"
 }
 
 func isErrTooManyOpenFd(err error) bool {
-	// TODO implement this.
 	return false
 }

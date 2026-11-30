@@ -1,56 +1,51 @@
 package main
 
 var directDomainList = []string{
-	// 视频
-	"xunlei.com", // 迅雷
+	// 视频 & 直播
+	"bilibili.com",
+	"bilivideo.com",
+	"hdslb.com",
+	"douyin.com",
+	"bytedance.com",
+	"iqiyi.com",
+	"xunlei.com",
 	"kankan.com",
 	"kanimg.com",
-
-	"tdimg.com", // 土豆
-	"tudou.com",
-	"tudouui.com",
-
-	"soku.com", // 优酷
+	"soku.com",
 	"youku.com",
 	"ykimg.com",
 
-	"ku6.cn", // 酷六
-	"ku6.com",
-	"ku6cdn.com",
-	"ku6img.com",
-
-	// 电商
+	// 电商 & 生活
 	"z.cn",
 	"amazon.cn",
-
 	"360buy.com",
 	"360buyimg.com",
 	"jd.com",
-
-	"51buy.com",
-	"icson.com",
-
+	"jdimg.com",
 	"dangdang.com",
 	"ddimg.cn",
-
-	"yihaodian.com",
-	"yihaodianimg.com",
-
-	"paipai.com",
-	"paipaiimg.com",
-
 	"tmall.com",
 	"taobao.com",
 	"taobaocdn.com",
 	"tbcdn.cn",
 	"etao.com",
+	"pinduoduo.com",
+	"yangkeduo.com",
+	"meituan.com",
+	"dianping.com",
+	"dpfile.com",
+	"mi.com",
+	"xiaomi.com",
 
+	// 支付 & 云服务
 	"aicdn.com",
 	"alicdn.com",
 	"alimama.cn",
 	"alimama.com",
 	"alipay.com",
 	"alipayobjects.com",
+	"aliyun.com",
+	"aliyuncs.com",
 
 	// 银行
 	"bankcomm.com",
@@ -69,19 +64,11 @@ var directDomainList = []string{
 	"t.cn",
 	"weibo.com",
 	"zhihu.com",
-	"kaixin001.com",
 	"qq.com",
-
-	"renren.com",
-	"rrimg.com",
-	"xiaonei.com",
-	"xnimg.cn",
-	"xnpic.com",
-
-	"dianping.com", // 点评
-	"dpfile.com",
-
-	"huaban.com", // 又拍云的几个
+	"weixin.qq.com",
+	"wx.qq.com",
+	"xiaohongshu.com",
+	"huaban.com",
 	"yupoo.com",
 	"upyun.com",
 	"upaiyun.com",

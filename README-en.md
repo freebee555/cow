@@ -7,12 +7,12 @@ Current version: 0.11.0 (modernized)
 ## Features
 
 - **HTTP proxy mode** — standard HTTP proxy, configure your browser and go
-- **SOCKS5 listener mode** — native SOCKS5 server for any SOCKS5 client (curl, ssh, browser extensions, etc.)
-- **SOCKS5 parent proxy** — SOCKS5 upstream only, supports multiple addresses with automatic failover
+- **SOCKS5 listener mode** — native SOCKS5 server for any SOCKS5 client (curl, ssh, browser extensions, etc.) with auth, port filtering, and post-connect retry
+- **SOCKS5 parent proxy** — SOCKS5 upstream only (optional username/password auth), supports multiple addresses with automatic failover
 - **Smart routing** — learns which sites are blocked, switches between direct and proxy automatically
 - **PAC auto-generation** — directly accessible domains are added to PAC for faster browsing
 - **Built-in domain lists** — common Chinese direct-access sites (social, video, banking, shopping)
-- **Client authentication** — username/password support
+- **Client authentication** — IPv4/IPv6 CIDR allowlist and username/password auth (HTTP & SOCKS5)
 
 ## Differences from upstream
 
@@ -47,14 +47,18 @@ GOOS=windows GOARCH=amd64 go build -o cow.exe ./...
 Config file: `~/.cow/rc` (Unix) or `rc.txt` in the same directory as the binary (Windows).
 
 ```ini
+# Mixed listener (HTTP + SOCKS5 + PAC on a single port)
+# listen = mixed://127.0.0.1:7777
+
 # HTTP proxy listener (set browser proxy to http://127.0.0.1:7777)
 listen = http://127.0.0.1:7777
 
 # SOCKS5 listener mode (for native SOCKS5 clients)
 # listen = socks5://127.0.0.1:1080
 
-# SOCKS5 parent proxy
+# SOCKS5 parent proxy (optional user:pass@ prefix)
 proxy = socks5://127.0.0.1:1080
+# proxy = socks5://user:pass@127.0.0.1:1080
 
 # Multiple proxies: tried in order, fails over to next automatically
 # proxy = socks5://192.168.1.100:1080
@@ -80,20 +84,23 @@ cow -rc <path>  specify config file path
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `listen` | Local listen address | `listen = http://127.0.0.1:7777` or `listen = socks5://127.0.0.1:1080` |
-| `proxy` | SOCKS5 parent proxy | `proxy = socks5://127.0.0.1:1080` |
+| `listen` | Local listen address | `listen = mixed://127.0.0.1:7777`, `http://...`, or `socks5://...` |
+| `proxy` | SOCKS5 parent proxy | `proxy = socks5://127.0.0.1:1080` or `proxy = socks5://user:pass@host:port` |
 | `socksParent` | Same as above (legacy) | `socksParent = 127.0.0.1:1080` |
 | `alwaysProxy` | Always use parent proxy | `alwaysProxy = true` |
-| `userPasswd` | HTTP client auth | `userPasswd = user:pass` |
+| `userPasswd` | Client auth (HTTP & SOCKS5) | `userPasswd = user:pass` |
+| `allowedClient` | Allowed client IP/CIDR list | `allowedClient = 127.0.0.1, 192.168.1.0/24, ::1` |
+| `tunnelAllowedPort` | Allowed tunnel target ports | `tunnelAllowedPort = 80, 443` |
 | `dialTimeout` | Dial timeout | `dialTimeout = 5s` |
 | `readTimeout` | Read timeout | `readTimeout = 10s` |
+| `raceDelay` | Staggered racing delay (`0` disables) | `raceDelay = 500ms` |
 | `logFile` | Log file path | `logFile = /var/log/cow.log` |
 | `detectSSLErr` | Detect SSL errors | `detectSSLErr = true` |
-| `estimateTarget` | Timeout estimation target | `estimateTarget = example.com` |
+| `estimateTarget` | Timeout estimation target | `estimateTarget = connect.rom.miui.com/generate_204` |
 
 ## Manual blocked/direct sites
 
-Place `blocked` and `direct` files in the config directory. On Windows, use `blocked.txt` and `direct.txt`.
+Place `blocked` and `direct` files in the config directory (auto-reloaded every 5s and on Unix `SIGHUP`). On Windows, use `blocked.txt` and `direct.txt`.
 
 One domain per line:
 
@@ -113,7 +120,7 @@ One domain per line:
 
 COW treats the following as GFW interference: connection reset, connection timeout, read timeout.
 
-Blocked sites are retried directly every 2 minutes. Timeout thresholds are recalibrated every 30 seconds.
+Blocked sites are retried directly every 2 minutes. Timeout thresholds are recalibrated every 1 minute.
 
 ## Tech stack
 
