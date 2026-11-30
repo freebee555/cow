@@ -95,10 +95,9 @@ listen = http://127.0.0.1:7777
 # 从服务器读超时
 #readTimeout = 5s
 
-# 基于 client 是否很快关闭连接来检测 SSL 错误，只对 Chrome 有效
-# （Chrome 遇到 SSL 错误会直接关闭连接，而不是让用户选择是否继续）
-# 可能将可直连网站误判为被墙网站，当 GFW 进行 SSL 中间人攻击时可以考虑使用
-#detectSSLErr = false
+# 检测直连 TLS 劫持（包含明文 HTTP 注入、非法的 TLS 响应头、服务端致命告警、
+# 直连 TLS EOF 以及客户端证书错误致命告警），默认开启
+#detectSSLErr = true
 
 # 修改 stat/blocked/direct 文件路径，如不指定，默认在配置文件所在目录下
 # 执行 cow 的用户需要有对 stat 文件所在目录的写权限才能更新 stat 文件

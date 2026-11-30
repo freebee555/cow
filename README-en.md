@@ -7,7 +7,7 @@ Current version: 0.11.0 (modernized)
 ## Features
 
 - **HTTP proxy mode** — standard HTTP proxy, configure your browser and go
-- **SOCKS5 listener mode** — native SOCKS5 server for any SOCKS5 client (curl, ssh, browser extensions, etc.) with auth, port filtering, and post-connect retry
+- **SOCKS5 listener mode** — native SOCKS5 server supporting TCP `CONNECT` and UDP `UDP ASSOCIATE` (HTTP/3 QUIC & UDP relay), auth, port filtering, and post-connect retry
 - **SOCKS5 parent proxy** — SOCKS5 upstream only (optional username/password auth), supports multiple addresses with automatic failover
 - **Smart routing** — learns which sites are blocked, switches between direct and proxy automatically
 - **PAC auto-generation** — directly accessible domains are added to PAC for faster browsing
@@ -96,7 +96,7 @@ cow -rc <path>  specify config file path
 | `readTimeout` | Read timeout | `readTimeout = 10s` |
 | `raceDelay` | Staggered racing delay (`0` disables) | `raceDelay = 500ms` |
 | `logFile` | Log file path | `logFile = /var/log/cow.log` |
-| `detectSSLErr` | Detect SSL errors | `detectSSLErr = true` |
+| `detectSSLErr` | Detect direct TLS hijacking & cert alerts (default on) | `detectSSLErr = true` |
 | `estimateTarget` | Timeout estimation target | `estimateTarget = connect.rom.miui.com/generate_204` |
 | `webAddr` | Embedded Web dashboard address | `webAddr = 0.0.0.0:7778` |
 | `webAuth` | Web dashboard Basic auth | `webAuth = admin:secret` |

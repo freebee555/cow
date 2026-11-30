@@ -82,7 +82,7 @@ func initConfig(rcFile string) {
 	config.DirectFile = filepath.Join(config.dir, directFname)
 	config.StatFile = filepath.Join(config.dir, statFname)
 
-	config.DetectSSLErr = false
+	config.DetectSSLErr = true
 	config.AlwaysProxy = false
 
 	config.AuthTimeout = 2 * time.Hour

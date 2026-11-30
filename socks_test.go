@@ -723,6 +723,9 @@ func (m *mockParentPoolForRetry) empty() bool     { return false }
 func (m *mockParentPoolForRetry) connect(u *URL) (net.Conn, error) {
 	return m.dial(u)
 }
+func (m *mockParentPoolForRetry) associateUDP() (*socksUDPAssoc, error) {
+	return nil, errors.New("udp associate not mocked")
+}
 func (m *mockParentPoolForRetry) resetFailures() {}
 
 type resetDirectConn struct {

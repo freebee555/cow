@@ -45,11 +45,6 @@ const defaultServerConnTimeout = 15 * time.Second
 const clientConnTimeout = 15 * time.Second
 const fullKeepAliveHeader = "Keep-Alive: timeout=15\r\n"
 
-// If client closed connection for HTTP CONNECT method in less then 1 second,
-// consider it as an ssl error. This is only effective for Chrome which will
-// drop connection immediately upon SSL error.
-const sslLeastDuration = time.Second
-
 // Some code are learnt from the http package
 
 // encapulate actual error for an retry error
@@ -92,12 +87,14 @@ const (
 
 type serverConn struct {
 	net.Conn
-	bufRd       *bufio.Reader
-	hostPort    string
-	state       atomic.Int32
-	willCloseOn time.Time
-	siteInfo    *VisitCnt
-	visited     atomic.Bool
+	bufRd          *bufio.Reader
+	hostPort       string
+	state          atomic.Int32
+	willCloseOn    time.Time
+	siteInfo       *VisitCnt
+	visited        atomic.Bool
+	clientSentTLS  atomic.Bool
+	tlsCertChecked atomic.Bool
 }
 
 func (sv *serverConn) getState() serverConnState {
@@ -681,7 +678,10 @@ func (sv *serverConn) Close() error {
 		debug.Printf("close connection to %s remains %d concurrent connections\n",
 			sv.hostPort, decSrvConnCnt(sv.hostPort))
 	}
-	return sv.Conn.Close()
+	if sv.Conn != nil {
+		return sv.Conn.Close()
+	}
+	return nil
 }
 
 func (sv *serverConn) maybeFake() bool {
@@ -713,13 +713,6 @@ func (sv *serverConn) setReadTimeout(msg string) {
 
 func (sv *serverConn) unsetReadTimeout(msg string) {
 	unsetConnReadTimeout(sv.Conn, msg)
-}
-
-func (sv *serverConn) maybeSSLErr(cliStart time.Time) bool {
-	// If client closes connection very soon, maybe there's SSL error, maybe
-	// not (e.g. user stopped request).
-	// COW can't tell which is the case, so this detection is not reliable.
-	return sv.getState() > svConnected && time.Since(cliStart) < sslLeastDuration
 }
 
 func (sv *serverConn) mayBeClosed() bool {
@@ -764,17 +757,44 @@ func copyServer2Client(sv *serverConn, c *clientConn, r *Request) (err error) {
 		}
 		var n int
 		if n, err = sv.Read(buf); err != nil {
-			if sv.maybeFake() && maybeBlocked(err) {
+			if sv.maybeFake() && (maybeBlocked(err) || (config.DetectSSLErr && sv.clientSentTLS.Load() && err == io.EOF && !parentProxy.empty())) {
 				siteStat.TempBlocked(r.URL)
+				if err == io.EOF {
+					routeEvents.Record(RouteEvent{
+						Protocol: "CONNECT",
+						Host:     r.URL.Host,
+						HostPort: r.URL.HostPort,
+						Domain:   r.URL.Domain,
+						Client:   remoteHost(c.RemoteAddr()),
+						Action:   "retry-proxy",
+						Reason:   "tls-direct-eof",
+						Upstream: "direct",
+					})
+				}
 				debug.Printf("srv->cli blocked site %s detected, err: %v retry\n", r.URL.HostPort, err)
 				return RetryError{err}
 			}
-			// Expected error besides EOF: "use of closed network connection",
-			// this is to make blocking read return.
-			// debug.Printf("copyServer2Client read data: %v\n", err)
 			return
 		}
+		if total == 0 && sv.maybeFake() && config.DetectSSLErr && sv.clientSentTLS.Load() && !parentProxy.empty() {
+			if hijacked, reason := detectTLSHijackServerReply(buf[:n]); hijacked {
+				siteStat.TempBlocked(r.URL)
+				routeEvents.Record(RouteEvent{
+					Protocol: "CONNECT",
+					Host:     r.URL.Host,
+					HostPort: r.URL.HostPort,
+					Domain:   r.URL.Domain,
+					Client:   remoteHost(c.RemoteAddr()),
+					Action:   "retry-proxy",
+					Reason:   reason,
+					Upstream: "direct",
+				})
+				debug.Printf("srv->cli TLS hijack %s on %s, retrying via parent\n", reason, r.URL.HostPort)
+				return RetryError{errors.New(reason)}
+			}
+		}
 		total += n
+		sv.setState(svSendRecvResponse)
 		if _, err = c.Write(buf[0:n]); err != nil {
 			// debug.Printf("copyServer2Client write data: %v\n", err)
 			return
@@ -782,7 +802,6 @@ func copyServer2Client(sv *serverConn, c *clientConn, r *Request) (err error) {
 		// debug.Printf("srv(%s)->cli(%s) sent %d bytes data\n", r.URL.HostPort, c.RemoteAddr(), total)
 		// set state to rsRecvBody to indicate the request has partial response sent to client
 		r.setState(rsRecvBody)
-		sv.setState(svSendRecvResponse)
 		if total > relayVisitThreshold {
 			sv.updateVisit()
 		}
@@ -819,10 +838,10 @@ func (sw *serverWriter) Write(p []byte) (int, error) {
 	return sw.sv.Write(p)
 }
 
-func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped *atomic.Bool, done chan struct{}) (err error) {
-	defer close(done)
+func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped *atomic.Bool) (err error) {
 
 	var n int
+	cliSentAny := false
 
 	if r.isRetry() {
 		if debug {
@@ -833,6 +852,7 @@ func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped *at
 			debug.Println("cli->srv send to server error")
 			return
 		}
+		cliSentAny = len(r.rawBody()) > 0
 	}
 
 	w := newServerWriter(r, sv)
@@ -840,6 +860,12 @@ func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped *at
 		n = c.bufRd.Buffered()
 		if n > 0 {
 			buffered, _ := c.bufRd.Peek(n) // should not return error
+			if !cliSentAny {
+				cliSentAny = true
+				if sv.maybeFake() && isTLSClientHello(buffered) {
+					sv.clientSentTLS.Store(true)
+				}
+			}
 			if _, err = w.Write(buffered); err != nil {
 				return
 			}
@@ -851,10 +877,6 @@ func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped *at
 		c.releaseBuf()
 	}
 
-	var start time.Time
-	if config.DetectSSLErr {
-		start = time.Now()
-	}
 	buf := connectBufPool.Get().([]byte)
 	defer func() {
 		connectBufPool.Put(buf)
@@ -864,12 +886,35 @@ func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped *at
 			if isErrTimeout(err) && srvStopped.Load() {
 				return nil
 			}
-			if config.DetectSSLErr && sv.maybeFake() && (isErrConnReset(err) || err == io.EOF) &&
-				sv.maybeSSLErr(start) {
-				debug.Println("client connection closed very soon, taken as SSL error:", r)
-				siteStat.TempBlocked(r.URL)
-			}
 			return
+		}
+
+		if !cliSentAny {
+			cliSentAny = true
+			if sv.maybeFake() && isTLSClientHello(buf[:n]) {
+				sv.clientSentTLS.Store(true)
+			}
+		} else if config.DetectSSLErr && sv.getState() == svSendRecvResponse &&
+			sv.isDirect() && !sv.siteInfo.AlwaysDirect() && !parentProxy.empty() &&
+			sv.clientSentTLS.Load() && !sv.tlsCertChecked.Load() {
+			if buf[0] == 0x17 {
+				sv.tlsCertChecked.Store(true)
+			} else if detected, desc := detectTLSClientCertAlert(buf[:n]); detected {
+				sv.tlsCertChecked.Store(true)
+				siteStat.TempBlocked(r.URL)
+				reason := fmt.Sprintf("tls-client-cert-alert-%d", desc)
+				routeEvents.Record(RouteEvent{
+					Protocol: "CONNECT",
+					Host:     r.URL.Host,
+					HostPort: r.URL.HostPort,
+					Domain:   r.URL.Domain,
+					Client:   remoteHost(c.RemoteAddr()),
+					Action:   "retry-proxy",
+					Reason:   reason,
+					Upstream: "direct",
+				})
+				debug.Printf("cli->srv client TLS cert alert (%d) on %s, marked TempBlocked\n", desc, r.URL.HostPort)
+			}
 		}
 
 		if _, err = w.Write(buf[:n]); err != nil {
@@ -896,7 +941,8 @@ func (sv *serverConn) doConnect(r *Request, c *clientConn) (err error) {
 	done := make(chan struct{})
 	var srvStopped atomic.Bool
 	go func() {
-		cli2srvErr = copyClient2Server(c, sv, r, &srvStopped, done)
+		defer close(done)
+		cli2srvErr = copyClient2Server(c, sv, r, &srvStopped)
 		// Close sv to force read from server in copyServer2Client return.
 		// Note: there's no other code closing the server connection for CONNECT.
 		sv.Close()

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -94,7 +95,13 @@ func handleSocksConnection(clientConn net.Conn) {
 		sendSocksReply(clientConn, 0x01)
 		return
 	}
-	if req[1] != 0x01 {
+	switch req[1] {
+	case 0x01:
+		// TCP CONNECT handled below
+	case 0x03:
+		handleSocksUDPAssociate(clientConn, req[3])
+		return
+	default:
 		sendSocksReply(clientConn, 0x07)
 		return
 	}
@@ -223,47 +230,52 @@ func authenticateSocksUserPass(clientConn net.Conn) bool {
 }
 
 func readSocksHostPort(conn net.Conn, atyp byte) (string, bool) {
+	hostPort, _, ok := readSocksAddr(conn, atyp, false)
+	return hostPort, ok
+}
+
+func readSocksAddr(conn net.Conn, atyp byte, allowZeroPort bool) (string, uint16, bool) {
 	switch atyp {
 	case 0x01:
 		addr := make([]byte, 4+2)
 		if _, err := io.ReadFull(conn, addr); err != nil {
-			return "", false
+			return "", 0, false
 		}
 		ip := net.IP(addr[0:4])
 		port := binary.BigEndian.Uint16(addr[4:6])
-		if port == 0 {
-			return "", false
+		if !allowZeroPort && port == 0 {
+			return "", 0, false
 		}
-		return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), true
+		return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), port, true
 	case 0x03:
 		lenBuf := make([]byte, 1)
 		if _, err := io.ReadFull(conn, lenBuf); err != nil {
-			return "", false
+			return "", 0, false
 		}
 		domainLen := int(lenBuf[0])
 		domainAndPort := make([]byte, domainLen+2)
 		if _, err := io.ReadFull(conn, domainAndPort); err != nil {
-			return "", false
+			return "", 0, false
 		}
 		host := string(domainAndPort[0:domainLen])
 		port := binary.BigEndian.Uint16(domainAndPort[domainLen:])
-		if domainLen == 0 || port == 0 {
-			return "", false
+		if domainLen == 0 || (!allowZeroPort && port == 0) {
+			return "", 0, false
 		}
-		return net.JoinHostPort(host, fmt.Sprintf("%d", port)), true
+		return net.JoinHostPort(host, fmt.Sprintf("%d", port)), port, true
 	case 0x04:
 		addr := make([]byte, 16+2)
 		if _, err := io.ReadFull(conn, addr); err != nil {
-			return "", false
+			return "", 0, false
 		}
 		ip := net.IP(addr[0:16])
 		port := binary.BigEndian.Uint16(addr[16:18])
-		if port == 0 {
-			return "", false
+		if !allowZeroPort && port == 0 {
+			return "", 0, false
 		}
-		return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), true
+		return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), port, true
 	default:
-		return "", false
+		return "", 0, false
 	}
 }
 
@@ -293,7 +305,7 @@ func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *
 
 	go func() {
 		defer close(done)
-		copySocksClient2Server(clientConn, sv, &srvStopped, &retryBuf, &partial)
+		copySocksClient2Server(clientConn, sv, url, &srvStopped, &retryBuf, &partial)
 	}()
 
 	srvErr := copySocksServer2Client(sv, clientConn, url)
@@ -334,11 +346,12 @@ func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *
 	sv.Close()
 }
 
-func copySocksClient2Server(clientConn net.Conn, sv *serverConn, srvStopped *atomic.Bool, retryBuf *bytes.Buffer, partial *bool) {
+func copySocksClient2Server(clientConn net.Conn, sv *serverConn, url *URL, srvStopped *atomic.Bool, retryBuf *bytes.Buffer, partial *bool) {
 	buf := connectBufPool.Get().([]byte)
 	defer connectBufPool.Put(buf)
 
 	const maxSocksRetryBuf = 2 * httpBufSize
+	cliSentAny := false
 
 	for {
 		n, err := clientConn.Read(buf)
@@ -350,6 +363,34 @@ func copySocksClient2Server(clientConn net.Conn, sv *serverConn, srvStopped *ato
 				closeWrite(sv.Conn)
 			}
 			return
+		}
+
+		if !cliSentAny {
+			cliSentAny = true
+			if sv.maybeFake() && isTLSClientHello(buf[:n]) {
+				sv.clientSentTLS.Store(true)
+			}
+		} else if config.DetectSSLErr && sv.getState() == svSendRecvResponse &&
+			sv.isDirect() && !sv.siteInfo.AlwaysDirect() && !parentProxy.empty() &&
+			sv.clientSentTLS.Load() && !sv.tlsCertChecked.Load() {
+			if buf[0] == 0x17 {
+				sv.tlsCertChecked.Store(true)
+			} else if detected, desc := detectTLSClientCertAlert(buf[:n]); detected {
+				sv.tlsCertChecked.Store(true)
+				siteStat.TempBlocked(url)
+				reason := fmt.Sprintf("tls-client-cert-alert-%d", desc)
+				routeEvents.Record(RouteEvent{
+					Protocol: "SOCKS5",
+					Host:     url.Host,
+					HostPort: url.HostPort,
+					Domain:   url.Domain,
+					Client:   remoteHost(clientConn.RemoteAddr()),
+					Action:   "retry-proxy",
+					Reason:   reason,
+					Upstream: "direct",
+				})
+				debug.Printf("socks cli->srv client TLS cert alert (%d) on %s, marked TempBlocked\n", desc, url.HostPort)
+			}
 		}
 
 		if sv.maybeFake() && !*partial {
@@ -384,18 +425,47 @@ func copySocksServer2Client(sv *serverConn, clientConn net.Conn, url *URL) error
 
 		n, err := sv.Read(buf)
 		if err != nil {
-			if sv.maybeFake() && maybeBlocked(err) {
+			if sv.maybeFake() && (maybeBlocked(err) || (config.DetectSSLErr && sv.clientSentTLS.Load() && err == io.EOF && !parentProxy.empty())) {
 				siteStat.TempBlocked(url)
+				if err == io.EOF {
+					routeEvents.Record(RouteEvent{
+						Protocol: "SOCKS5",
+						Host:     url.Host,
+						HostPort: url.HostPort,
+						Domain:   url.Domain,
+						Client:   remoteHost(clientConn.RemoteAddr()),
+						Action:   "retry-proxy",
+						Reason:   "tls-direct-eof",
+						Upstream: "direct",
+					})
+				}
 				debug.Printf("socks srv->cli blocked site %s detected, err: %v retry\n", url.HostPort, err)
 				return RetryError{err}
 			}
 			return err
 		}
+		if total == 0 && sv.maybeFake() && config.DetectSSLErr && sv.clientSentTLS.Load() && !parentProxy.empty() {
+			if hijacked, reason := detectTLSHijackServerReply(buf[:n]); hijacked {
+				siteStat.TempBlocked(url)
+				routeEvents.Record(RouteEvent{
+					Protocol: "SOCKS5",
+					Host:     url.Host,
+					HostPort: url.HostPort,
+					Domain:   url.Domain,
+					Client:   remoteHost(clientConn.RemoteAddr()),
+					Action:   "retry-proxy",
+					Reason:   reason,
+					Upstream: "direct",
+				})
+				debug.Printf("socks srv->cli TLS hijack %s on %s, retrying via parent\n", reason, url.HostPort)
+				return RetryError{errors.New(reason)}
+			}
+		}
 		total += n
+		sv.setState(svSendRecvResponse)
 		if _, werr := clientConn.Write(buf[:n]); werr != nil {
 			return werr
 		}
-		sv.setState(svSendRecvResponse)
 		if total > relayVisitThreshold {
 			sv.updateVisit()
 		}

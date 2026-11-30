@@ -16,6 +16,7 @@ func TestGetFromEmptyPool(t *testing.T) {
 }
 
 func TestConnPool(t *testing.T) {
+	cp := &ConnPool{idleConn: map[string]chan *serverConn{}}
 	closeOn := time.Now().Add(10 * time.Second)
 	conns := []*serverConn{
 		{hostPort: "example.com:80", willCloseOn: closeOn},
@@ -27,8 +28,9 @@ func TestConnPool(t *testing.T) {
 		{hostPort: "www.google.com:80", willCloseOn: closeOn},
 	}
 	for _, sv := range conns {
-		connPool.Put(sv)
+		cp.Put(sv)
 	}
+	defer cp.CloseAll()
 
 	testData := []struct {
 		hostPort string
@@ -43,7 +45,7 @@ func TestConnPool(t *testing.T) {
 	}
 
 	for _, td := range testData {
-		sv := connPool.Get(td.hostPort, true)
+		sv := cp.Get(td.hostPort, true)
 		if td.found {
 			if sv == nil {
 				t.Error("should find conn for", td.hostPort)

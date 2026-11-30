@@ -27,6 +27,7 @@ type ParentPool interface {
 	// Select a proxy from the pool and connect. May try several proxies until
 	// one that succeeds, return nil and error if all parent proxies fail.
 	connect(*URL) (net.Conn, error)
+	associateUDP() (*socksUDPAssoc, error)
 	resetFailures()
 }
 
@@ -171,6 +172,65 @@ func connectInOrder(url *URL, pp []ParentWithFail, start int) (srvconn net.Conn,
 	return nil, err
 }
 
+func (pp *backupParentPool) associateUDP() (*socksUDPAssoc, error) {
+	const baseFailCnt = 9
+	nproxy := len(pp.parent)
+	if nproxy == 0 {
+		return nil, errors.New("no parent proxy")
+	}
+	start := int(pp.preferred.Load())
+	if start < 0 || start >= nproxy {
+		start = 0
+	}
+
+	var skipped []int
+	var lastErr error
+	for i := 0; i < nproxy; i++ {
+		proxyId := (start + i) % nproxy
+		parent := &pp.parent[proxyId]
+		failCnt := int(parent.fail.Load())
+		if failCnt > 0 && rand.Intn(failCnt+baseFailCnt) != 0 {
+			skipped = append(skipped, proxyId)
+			continue
+		}
+		sp, ok := parent.ParentProxy.(*socksParent)
+		if !ok {
+			continue
+		}
+		assoc, err := sp.associateUDP()
+		if err == nil {
+			parent.fail.Store(0)
+			return assoc, nil
+		}
+		lastErr = err
+		if !networkBad() {
+			for {
+				cur := parent.fail.Load()
+				if cur >= 30 || parent.fail.CompareAndSwap(cur, cur+1) {
+					break
+				}
+			}
+		}
+	}
+	for _, skippedId := range skipped {
+		parent := &pp.parent[skippedId]
+		sp, ok := parent.ParentProxy.(*socksParent)
+		if !ok {
+			continue
+		}
+		assoc, err := sp.associateUDP()
+		if err == nil {
+			parent.fail.Store(0)
+			return assoc, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		return nil, errors.New("no socks5 parent proxy available for UDP associate")
+	}
+	return nil, lastErr
+}
+
 // For socks documentation, refer to rfc 1928 http://www.ietf.org/rfc/rfc1928.txt
 
 var socksError = [...]string{
@@ -268,7 +328,7 @@ func (sp *socksParent) connect(url *URL) (net.Conn, error) {
 	return socksConn{c, sp}, nil
 }
 
-func socksParentHandshake(c net.Conn, sp *socksParent, url *URL) error {
+func socksParentNegotiate(c net.Conn, sp *socksParent) error {
 	methodMsg := socksMsgVerMethodNoAuth
 	if sp.user != "" {
 		methodMsg = socksMsgVerMethodUserPass
@@ -291,17 +351,80 @@ func socksParentHandshake(c net.Conn, sp *socksParent, url *URL) error {
 	switch repBuf[1] {
 	case 0x00:
 		// No authentication required
+		return nil
 	case 0x02:
 		if sp.user == "" {
 			return socksProtocolErr
 		}
-		if err := socksParentAuth(c, sp.user, sp.passwd); err != nil {
-			return err
-		}
+		return socksParentAuth(c, sp.user, sp.passwd)
 	default:
 		errl.Printf("socks ver/method selection reply error ver %d method %d\n",
 			repBuf[0], repBuf[1])
 		return socksProtocolErr
+	}
+}
+
+func readSocksReplyAddr(c net.Conn, targetLabel string) (string, uint16, error) {
+	// Read RFC 1928 variable-length reply: VER(1) + REP(1) + RSV(1) + ATYP(1) + BND.ADDR + BND.PORT(2)
+	var hdr [4]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		if err != io.EOF {
+			errl.Printf("read socks reply err %v\n", err)
+		}
+		return "", 0, fmt.Errorf("read socks reply failed: %w", err)
+	}
+	if hdr[0] != 5 {
+		errl.Printf("socks reply %s VER %d not supported\n", targetLabel, hdr[0])
+		return "", 0, socksProtocolErr
+	}
+	if hdr[1] != 0 {
+		msg := "unknown error"
+		if int(hdr[1]) < len(socksError) && socksError[hdr[1]] != "" {
+			msg = socksError[hdr[1]]
+		}
+		errl.Printf("socks reply %s error %d (%s)\n", targetLabel, hdr[1], msg)
+		return "", 0, fmt.Errorf("socks command failed: %s (code %d)", msg, hdr[1])
+	}
+
+	switch hdr[3] {
+	case 0x01:
+		var rest [4 + 2]byte
+		if _, err := io.ReadFull(c, rest[:]); err != nil {
+			return "", 0, err
+		}
+		ip := net.IP(rest[0:4])
+		port := binary.BigEndian.Uint16(rest[4:6])
+		return ip.String(), port, nil
+	case 0x03:
+		var lenBuf [1]byte
+		if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+			return "", 0, err
+		}
+		dlen := int(lenBuf[0])
+		rest := make([]byte, dlen+2)
+		if _, err := io.ReadFull(c, rest); err != nil {
+			return "", 0, err
+		}
+		host := string(rest[:dlen])
+		port := binary.BigEndian.Uint16(rest[dlen:])
+		return host, port, nil
+	case 0x04:
+		var rest [16 + 2]byte
+		if _, err := io.ReadFull(c, rest[:]); err != nil {
+			return "", 0, err
+		}
+		ip := net.IP(rest[0:16])
+		port := binary.BigEndian.Uint16(rest[16:18])
+		return ip.String(), port, nil
+	default:
+		errl.Printf("socks reply %s unsupported ATYP %d\n", targetLabel, hdr[3])
+		return "", 0, socksProtocolErr
+	}
+}
+
+func socksParentHandshake(c net.Conn, sp *socksParent, url *URL) error {
+	if err := socksParentNegotiate(c, sp); err != nil {
+		return err
 	}
 
 	// Build and send CONNECT request
@@ -319,52 +442,86 @@ func socksParentHandshake(c net.Conn, sp *socksParent, url *URL) error {
 		return err
 	}
 
-	// Read RFC 1928 variable-length reply: VER(1) + REP(1) + RSV(1) + ATYP(1) + BND.ADDR + BND.PORT(2)
-	var hdr [4]byte
-	if _, err := io.ReadFull(c, hdr[:]); err != nil {
-		if err != io.EOF {
-			errl.Printf("read socks reply err %v\n", err)
-		}
-		return fmt.Errorf("connection failed (by socks server %s): %w", sp.server, err)
-	}
-	if hdr[0] != 5 {
-		errl.Printf("socks reply connect %s VER %d not supported\n", url.HostPort, hdr[0])
-		return socksProtocolErr
-	}
-	if hdr[1] != 0 {
-		msg := "unknown error"
-		if int(hdr[1]) < len(socksError) && socksError[hdr[1]] != "" {
-			msg = socksError[hdr[1]]
-		}
-		errl.Printf("socks reply connect %s error %d (%s)\n", url.HostPort, hdr[1], msg)
-		return fmt.Errorf("socks connect failed: %s (code %d)", msg, hdr[1])
-	}
+	_, _, err = readSocksReplyAddr(c, url.HostPort)
+	return err
+}
 
-	switch hdr[3] {
-	case 0x01:
-		var rest [4 + 2]byte
-		if _, err := io.ReadFull(c, rest[:]); err != nil {
-			return err
-		}
-	case 0x03:
-		var lenBuf [1]byte
-		if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
-			return err
-		}
-		rest := make([]byte, int(lenBuf[0])+2)
-		if _, err := io.ReadFull(c, rest); err != nil {
-			return err
-		}
-	case 0x04:
-		var rest [16 + 2]byte
-		if _, err := io.ReadFull(c, rest[:]); err != nil {
-			return err
-		}
-	default:
-		errl.Printf("socks reply connect %s unsupported ATYP %d\n", url.HostPort, hdr[3])
-		return socksProtocolErr
+type socksUDPAssoc struct {
+	ctrlConn  net.Conn
+	relayAddr *net.UDPAddr
+	parent    *socksParent
+}
+
+func (a *socksUDPAssoc) Close() error {
+	if a != nil && a.ctrlConn != nil {
+		return a.ctrlConn.Close()
 	}
 	return nil
+}
+
+func socksParentUDPAssociateHandshake(c net.Conn, sp *socksParent) (string, uint16, error) {
+	if err := socksParentNegotiate(c, sp); err != nil {
+		return "", 0, err
+	}
+	// CMD=0x03 (UDP ASSOCIATE) with 0.0.0.0:0
+	if _, err := c.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		return "", 0, err
+	}
+	host, port, err := readSocksReplyAddr(c, "udp-associate")
+	if err != nil {
+		return "", 0, err
+	}
+	if port == 0 {
+		return "", 0, errors.New("socks5 udp associate returned port 0")
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		if ph, _, splitErr := net.SplitHostPort(sp.server); splitErr == nil && ph != "" {
+			host = ph
+		}
+	}
+	return host, port, nil
+}
+
+func (sp *socksParent) associateUDP() (*socksUDPAssoc, error) {
+	dialTO := getDialTimeout()
+	if dialTO < defaultDialTimeout {
+		dialTO = defaultDialTimeout
+	}
+	c, err := net.DialTimeout("tcp", sp.server, dialTO)
+	if err != nil {
+		return nil, err
+	}
+
+	readTO := getReadTimeout()
+	if readTO < defaultReadTimeout {
+		readTO = defaultReadTimeout
+	}
+	if err := c.SetDeadline(time.Now().Add(readTO)); err != nil {
+		c.Close()
+		return nil, err
+	}
+
+	relayHost, relayPort, err := socksParentUDPAssociateHandshake(c, sp)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	if err := c.SetDeadline(zeroTime); err != nil {
+		c.Close()
+		return nil, err
+	}
+
+	relayAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(relayHost, strconv.Itoa(int(relayPort))))
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	debug.Printf("socks5 udp associate via %s -> relay %s\n", sp.server, relayAddr)
+	return &socksUDPAssoc{
+		ctrlConn:  c,
+		relayAddr: relayAddr,
+		parent:    sp,
+	}, nil
 }
 
 func socksParentAuth(c net.Conn, user, passwd string) error {

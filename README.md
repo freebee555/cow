@@ -7,7 +7,7 @@ COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网�
 ## 功能
 
 - **HTTP 监听模式** — 作为标准 HTTP 代理，浏览器设置代理即可使用，支持 PAC 自动配置
-- **SOCKS5 监听模式** — 原生 SOCKS5 服务器，支持任意 SOCKS5 客户端（curl、ssh、浏览器扩展等），支持认证、端口限制与连接后封锁重试
+- **SOCKS5 监听模式** — 原生 SOCKS5 服务器，支持 TCP `CONNECT` 与 UDP `UDP ASSOCIATE`（支持 QUIC/HTTP3 与 UDP 转发），支持认证、端口限制与连接后封锁重试
 - **SOCKS5 二级代理** — 仅支持 SOCKS5 作为上游代理（可选用户名密码认证），支持多个地址（故障自动切换）
 - **智能路由决策** — 自动学习哪些网站被墙，直连和代理动态切换，无需手动维护名单
 - **PAC 自动生成** — 直连成功的域名自动加入 PAC，浏览器可绕过 COW 直连加速
@@ -96,7 +96,7 @@ cow -rc /path/to/rc  指定配置文件路径
 | `readTimeout` | 读取超时 | `readTimeout = 10s` |
 | `raceDelay` | 错峰竞速延迟（`0` 关闭） | `raceDelay = 500ms` |
 | `logFile` | 日志文件路径 | `logFile = /var/log/cow.log` |
-| `detectSSLErr` | 检测 SSL 错误 | `detectSSLErr = true` |
+| `detectSSLErr` | 检测直连 TLS 劫持与证书告警（默认开启） | `detectSSLErr = true` |
 | `estimateTarget` | 超时估算目标 | `estimateTarget = connect.rom.miui.com/generate_204` |
 | `webAddr` | 内置 Web 面板监听地址 | `webAddr = 0.0.0.0:7778` |
 | `webAuth` | Web 面板 Basic 认证 | `webAuth = admin:secret` |
