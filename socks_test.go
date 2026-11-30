@@ -793,7 +793,7 @@ func TestSocksPipePostConnectGFWRetry(t *testing.T) {
 	}()
 
 	cliApp.SetDeadline(time.Now().Add(5 * time.Second))
-	clientHello := []byte("CLIENT-HELLO-SNI")
+	clientHello := sampleTLSClientHello()
 	if _, err := cliApp.Write(clientHello); err != nil {
 		t.Fatalf("client write failed: %v", err)
 	}

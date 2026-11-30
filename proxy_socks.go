@@ -317,7 +317,7 @@ func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *
 		_ = clientConn.SetReadDeadline(zeroTime)
 		sv.Close()
 
-		if !partial && !parentProxy.empty() {
+		if !partial && !parentProxy.empty() && canReplayTunnelBytes(retryBuf.Bytes()) {
 			if newSrvConn, err := routeConnectWithMeta(url, siteInfo, "SOCKS5-RETRY", remoteHost(clientConn.RemoteAddr())); err == nil {
 				newSV := newServerConn(newSrvConn, url.HostPort, siteInfo)
 				if debug {
@@ -367,8 +367,14 @@ func copySocksClient2Server(clientConn net.Conn, sv *serverConn, url *URL, srvSt
 
 		if !cliSentAny {
 			cliSentAny = true
-			if sv.maybeFake() && isTLSClientHello(buf[:n]) {
-				sv.clientSentTLS.Store(true)
+			if sv.maybeFake() {
+				if isTLSClientHello(buf[:n]) {
+					sv.clientSentTLS.Store(true)
+				} else {
+					// Never buffer or replay arbitrary non-TLS application bytes.
+					*partial = true
+					retryBuf.Reset()
+				}
 			}
 		} else if config.DetectSSLErr && sv.getState() == svSendRecvResponse &&
 			sv.isDirect() && !sv.siteInfo.AlwaysDirect() && !parentProxy.empty() &&

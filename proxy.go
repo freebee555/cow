@@ -242,6 +242,23 @@ end:
 	return errPageSent
 }
 
+// isIdempotentHTTPMethod reports whether an HTTP request method is idempotent
+// under RFC 9110 §9.2.2 and thus safe for automatic proxy retry after sending.
+func isIdempotentHTTPMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE":
+		return true
+	default:
+		return false
+	}
+}
+
+// canReplayTunnelBytes reports whether buffered tunnel bytes are safe to replay
+// onto a newly dialed connection (either zero business bytes sent or TLS ClientHello).
+func canReplayTunnelBytes(buf []byte) bool {
+	return len(buf) == 0 || isTLSClientHello(buf)
+}
+
 func (c *clientConn) shouldRetry(r *Request, sv *serverConn, re error) bool {
 	if !isErrRetry(re) {
 		return false
@@ -251,6 +268,33 @@ func (c *clientConn) shouldRetry(r *Request, sv *serverConn, re error) bool {
 		if debug {
 			debug.Printf("cli(%s) has sent some response, can't retry %v\n", c.RemoteAddr(), r)
 		}
+		return false
+	}
+	if r.isConnect {
+		if r.partial || r.raw == nil || !canReplayTunnelBytes(r.rawBody()) {
+			if debug {
+				debug.Printf("cli(%s) non-replayable CONNECT data, can't retry %v\n", c.RemoteAddr(), r)
+			}
+			return false
+		}
+		if r.tooManyRetry() {
+			if sv.maybeFake() {
+				siteStat.TempBlocked(r.URL)
+				r.tryCnt = 0
+				return true
+			}
+			debug.Printf("cli(%s) can't retry CONNECT %v tryCnt=%d\n", c.RemoteAddr(), r, r.tryCnt)
+			return false
+		}
+		return true
+	}
+	if !isIdempotentHTTPMethod(r.Method) {
+		if debug {
+			debug.Printf("cli(%s) non-idempotent %s cannot be auto-retried %v\n",
+				c.RemoteAddr(), r.Method, r)
+		}
+		sendErrorPage(c, "502 bad gateway", err.Error(),
+			genErrMsg(r, sv, "Non-idempotent request cannot be safely retried automatically."))
 		return false
 	}
 	if r.partial {
@@ -582,8 +626,9 @@ func (c *clientConn) readResponse(sv *serverConn, r *Request, rp *Response) (err
 
 func (c *clientConn) getServerConn(r *Request) (*serverConn, error) {
 	siteInfo := siteStat.GetVisitCnt(r.URL)
-	// For CONNECT method, always create new connection.
-	if r.isConnect {
+	// For CONNECT or non-idempotent requests, always dial a fresh connection so
+	// stale keep-alive sockets cannot break requests that must not be replayed.
+	if r.isConnect || !isIdempotentHTTPMethod(r.Method) {
 		return c.createServerConn(r, siteInfo)
 	}
 	sv := connPool.Get(r.URL.HostPort, siteInfo.AsDirect())
@@ -844,15 +889,19 @@ func copyClient2Server(c *clientConn, sv *serverConn, r *Request, srvStopped *at
 	cliSentAny := false
 
 	if r.isRetry() {
+		rawBody := r.rawBody()
 		if debug {
 			debug.Printf("cli(%s)->srv(%s) retry request %d bytes of buffered body\n",
-				c.RemoteAddr(), r.URL.HostPort, len(r.rawBody()))
+				c.RemoteAddr(), r.URL.HostPort, len(rawBody))
 		}
-		if _, err = sv.Write(r.rawBody()); err != nil {
+		if _, err = sv.Write(rawBody); err != nil {
 			debug.Println("cli->srv send to server error")
 			return
 		}
-		cliSentAny = len(r.rawBody()) > 0
+		cliSentAny = len(rawBody) > 0
+		if cliSentAny && sv.maybeFake() && isTLSClientHello(rawBody) {
+			sv.clientSentTLS.Store(true)
+		}
 	}
 
 	w := newServerWriter(r, sv)

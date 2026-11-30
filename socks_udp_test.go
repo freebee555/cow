@@ -870,3 +870,435 @@ func TestSocksUDPSessionLimitAndIdleTimeout(t *testing.T) {
 		t.Fatal("expected idle UDP session to close automatically")
 	}
 }
+
+func TestSocksUDPUpstreamReconnectCooldown(t *testing.T) {
+	origParent := parentProxy
+	origSS := siteStat
+	origConfig := config
+	defer func() {
+		parentProxy = origParent
+		siteStat = origSS
+		config = origConfig
+	}()
+
+	initConfig("")
+	siteStat = newSiteStat()
+	siteStat.load("")
+
+	mnet := newMemUDPNet()
+	clientCtrlSrv, clientCtrlCli := net.Pipe()
+	defer clientCtrlCli.Close()
+
+	proxyClientUDP := mnet.bind("127.0.0.1", 0)
+	clientAppUDP := mnet.bind("192.168.10.2", 43001)
+	directTarget := mnet.bind("93.184.216.34", 5353)
+	upstreamRelay := mnet.bind("10.0.0.2", 10820)
+
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, from, err := directTarget.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			directTarget.WriteTo(append([]byte("ok:"), buf[:n]...), from)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, from, err := upstreamRelay.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			h, p, pay, err := parseSocksUDPPacket(buf[:n])
+			if err != nil {
+				continue
+			}
+			rep, _ := encodeSocksUDPPacket(h, p, append([]byte("up:"), pay...))
+			upstreamRelay.WriteTo(rep, from)
+		}
+	}()
+
+	parentProxy = &backupParentPool{
+		parent: []ParentWithFail{{ParentProxy: newSocksParent("10.0.0.2:1080")}},
+	}
+
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	advanceNow := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	sess := newSocksUDPSession(clientCtrlSrv, proxyClientUDP, net.ParseIP("192.168.10.2"), 43001)
+	sess.now = getNow
+	sess.idleTimeout = 0
+	sess.upstreamRetryBase = 100 * time.Millisecond
+	sess.upstreamRetryMax = 400 * time.Millisecond
+	sess.listenPacket = func(network, address string) (net.PacketConn, error) {
+		return mnet.bind("127.0.0.1", 0), nil
+	}
+	sess.resolveUDP = func(host string, port uint16) (net.Addr, error) {
+		return &net.UDPAddr{IP: net.ParseIP(host), Port: int(port)}, nil
+	}
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var assocCalls atomic.Int32
+	var ctrlMu sync.Mutex
+	var activeCtrlCli net.Conn
+
+	sess.associateParent = func() (*socksUDPAssoc, error) {
+		assocCalls.Add(1)
+		if shouldFail.Load() {
+			return nil, errors.New("upstream refused")
+		}
+		srv, cli := net.Pipe()
+		ctrlMu.Lock()
+		activeCtrlCli = cli
+		ctrlMu.Unlock()
+		return &socksUDPAssoc{
+			ctrlConn:  srv,
+			relayAddr: upstreamRelay.addr,
+			parent:    newSocksParent("10.0.0.2:1080"),
+		}, nil
+	}
+
+	sessDone := make(chan struct{})
+	go func() {
+		defer close(sessDone)
+		sess.run()
+	}()
+
+	syncDirect := func(tag string) {
+		t.Helper()
+		pkt, _ := encodeSocksUDPPacket("93.184.216.34", 5353, []byte(tag))
+		if _, err := clientAppUDP.WriteTo(pkt, proxyClientUDP.addr); err != nil {
+			t.Fatalf("write direct %s: %v", tag, err)
+		}
+		buf := make([]byte, 1024)
+		n, _, err := clientAppUDP.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("read direct %s: %v", tag, err)
+		}
+		_, _, pay, err := parseSocksUDPPacket(buf[:n])
+		if err != nil || string(pay) != "ok:"+tag {
+			t.Fatalf("direct barrier %s got (%q, %v)", tag, string(pay), err)
+		}
+	}
+
+	blockedPkt, _ := encodeSocksUDPPacket("youtube.com", 443, []byte("probe"))
+
+	// 1. Send 3 blocked packets while upstream fails -> only 1 associateParent call due to 100ms cooldown;
+	// direct traffic on the same session continues unaffected.
+	clientAppUDP.WriteTo(blockedPkt, proxyClientUDP.addr)
+	clientAppUDP.WriteTo(blockedPkt, proxyClientUDP.addr)
+	clientAppUDP.WriteTo(blockedPkt, proxyClientUDP.addr)
+	syncDirect("barrier1")
+	if got := assocCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 associateParent call under cooldown, got %d", got)
+	}
+
+	// 2. Advance 100ms -> 2nd probe allowed, fails again -> backoff doubles to 200ms
+	advanceNow(100 * time.Millisecond)
+	clientAppUDP.WriteTo(blockedPkt, proxyClientUDP.addr)
+	clientAppUDP.WriteTo(blockedPkt, proxyClientUDP.addr)
+	syncDirect("barrier2")
+	if got := assocCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 associateParent calls after first backoff, got %d", got)
+	}
+
+	// 3. Advance 150ms (< 200ms) -> still in cooldown
+	advanceNow(150 * time.Millisecond)
+	clientAppUDP.WriteTo(blockedPkt, proxyClientUDP.addr)
+	syncDirect("barrier3")
+	if got := assocCalls.Load(); got != 2 {
+		t.Fatalf("expected cooldown to block 3rd probe at 150ms < 200ms, got %d", got)
+	}
+
+	// 4. Advance another 60ms (>= 200ms) and allow upstream to succeed -> succeeds and resets backoff
+	advanceNow(60 * time.Millisecond)
+	shouldFail.Store(false)
+	clientAppUDP.WriteTo(blockedPkt, proxyClientUDP.addr)
+	buf := make([]byte, 1024)
+	n, _, err := clientAppUDP.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("read recovered upstream reply: %v", err)
+	}
+	_, _, pay, _ := parseSocksUDPPacket(buf[:n])
+	if string(pay) != "up:probe" {
+		t.Fatalf("got %q, want up:probe", string(pay))
+	}
+	if got := assocCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 associateParent calls after recovery, got %d", got)
+	}
+
+	// 5. Simulate upstream disconnect and immediate failure -> backoff starts back at base (100ms)
+	ctrlMu.Lock()
+	cli := activeCtrlCli
+	ctrlMu.Unlock()
+	cli.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sess.upstreamMu.Lock()
+		cleared := sess.upstreamAssoc == nil
+		sess.upstreamMu.Unlock()
+		if cleared {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	shouldFail.Store(true)
+	clientAppUDP.WriteTo(blockedPkt, proxyClientUDP.addr)
+	syncDirect("barrier4")
+	sess.upstreamMu.Lock()
+	gotBackoff := sess.upstreamBackoff
+	sess.upstreamMu.Unlock()
+	if gotBackoff != 100*time.Millisecond {
+		t.Fatalf("expected backoff reset to base 100ms after prior success, got %v", gotBackoff)
+	}
+
+	clientCtrlCli.Close()
+	<-sessDone
+	clientAppUDP.Close()
+	directTarget.Close()
+	upstreamRelay.Close()
+}
+
+type writeFaultPacketConn struct {
+	net.PacketConn
+	failWrite func() error
+	onWrite   func()
+}
+
+func (w *writeFaultPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite()
+	}
+	if w.failWrite != nil {
+		if err := w.failWrite(); err != nil {
+			return 0, err
+		}
+	}
+	return w.PacketConn.WriteTo(p, addr)
+}
+
+func TestSocksUDPDirectRecoveryAndWriteError(t *testing.T) {
+	origParent := parentProxy
+	origSS := siteStat
+	origConfig := config
+	origEvents := routeEvents
+	defer func() {
+		parentProxy = origParent
+		siteStat = origSS
+		config = origConfig
+		routeEvents = origEvents
+	}()
+
+	initConfig("")
+	siteStat = newSiteStat()
+	siteStat.load("")
+
+	t.Run("rebuilds direct socket after read loop exits", func(t *testing.T) {
+		routeEvents = newEventRing(50)
+		mnet := newMemUDPNet()
+		clientCtrlSrv, clientCtrlCli := net.Pipe()
+		defer clientCtrlCli.Close()
+
+		proxyClientUDP := mnet.bind("127.0.0.1", 0)
+		clientAppUDP := mnet.bind("192.168.10.2", 44001)
+		directTarget := mnet.bind("93.184.216.34", 5353)
+
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				n, from, err := directTarget.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				directTarget.WriteTo(append([]byte("ok:"), buf[:n]...), from)
+			}
+		}()
+
+		sess := newSocksUDPSession(clientCtrlSrv, proxyClientUDP, net.ParseIP("192.168.10.2"), 44001)
+		var listenCalls atomic.Int32
+		var firstSocket atomic.Value
+		sess.listenPacket = func(network, address string) (net.PacketConn, error) {
+			pc := mnet.bind("127.0.0.1", 0)
+			if listenCalls.Add(1) == 1 {
+				firstSocket.Store(pc)
+			}
+			return pc, nil
+		}
+		sess.resolveUDP = func(host string, port uint16) (net.Addr, error) {
+			return &net.UDPAddr{IP: net.ParseIP(host), Port: int(port)}, nil
+		}
+
+		sessDone := make(chan struct{})
+		go func() {
+			defer close(sessDone)
+			sess.run()
+		}()
+
+		pkt1, _ := encodeSocksUDPPacket("93.184.216.34", 5353, []byte("p1"))
+		clientAppUDP.WriteTo(pkt1, proxyClientUDP.addr)
+		buf := make([]byte, 1024)
+		n, _, err := clientAppUDP.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("read p1: %v", err)
+		}
+		_, _, pay, _ := parseSocksUDPPacket(buf[:n])
+		if string(pay) != "ok:p1" {
+			t.Fatalf("got %q, want ok:p1", string(pay))
+		}
+
+		// Force-close first direct socket -> pumpDirectReplies exits and clears s.directUDP
+		firstSocket.Load().(*memPacketConn).Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sess.directMu.Lock()
+			cleared := sess.directUDP == nil
+			sess.directMu.Unlock()
+			if cleared {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		pkt2, _ := encodeSocksUDPPacket("93.184.216.34", 5353, []byte("p2"))
+		clientAppUDP.WriteTo(pkt2, proxyClientUDP.addr)
+		n, _, err = clientAppUDP.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("read p2 after rebuild: %v", err)
+		}
+		_, _, pay, _ = parseSocksUDPPacket(buf[:n])
+		if string(pay) != "ok:p2" {
+			t.Fatalf("got %q, want ok:p2", string(pay))
+		}
+		if got := listenCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 direct sockets after read-loop exit, got %d", got)
+		}
+
+		clientCtrlCli.Close()
+		<-sessDone
+		clientAppUDP.Close()
+		directTarget.Close()
+	})
+
+	t.Run("handles WriteTo errors with rebuild and failed event", func(t *testing.T) {
+		routeEvents = newEventRing(50)
+		mnet := newMemUDPNet()
+		clientCtrlSrv, clientCtrlCli := net.Pipe()
+		defer clientCtrlCli.Close()
+
+		proxyClientUDP := mnet.bind("127.0.0.1", 0)
+		clientAppUDP := mnet.bind("192.168.10.2", 44002)
+		directTarget := mnet.bind("93.184.216.34", 5353)
+
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				n, from, err := directTarget.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				directTarget.WriteTo(append([]byte("ok:"), buf[:n]...), from)
+			}
+		}()
+
+		var sockNum atomic.Int32
+		var failAll atomic.Bool
+		var writeCalls atomic.Int32
+		write2Done := make(chan struct{}, 1)
+
+		sess := newSocksUDPSession(clientCtrlSrv, proxyClientUDP, net.ParseIP("192.168.10.2"), 44002)
+		sess.listenPacket = func(network, address string) (net.PacketConn, error) {
+			id := sockNum.Add(1)
+			inner := mnet.bind("127.0.0.1", 0)
+			return &writeFaultPacketConn{
+				PacketConn: inner,
+				onWrite: func() {
+					if failAll.Load() && writeCalls.Add(1) >= 2 {
+						select {
+						case write2Done <- struct{}{}:
+						default:
+						}
+					}
+				},
+				failWrite: func() error {
+					if failAll.Load() || id == 1 {
+						return errors.New("simulated udp write error")
+					}
+					return nil
+				},
+			}, nil
+		}
+		sess.resolveUDP = func(host string, port uint16) (net.Addr, error) {
+			return &net.UDPAddr{IP: net.ParseIP(host), Port: int(port)}, nil
+		}
+
+		sessDone := make(chan struct{})
+		go func() {
+			defer close(sessDone)
+			sess.run()
+		}()
+
+		// Case A: Socket #1 WriteTo fails transiently -> sendViaDirect resets and succeeds on socket #2
+		pktA, _ := encodeSocksUDPPacket("93.184.216.34", 5353, []byte("transient"))
+		clientAppUDP.WriteTo(pktA, proxyClientUDP.addr)
+		buf := make([]byte, 1024)
+		n, _, err := clientAppUDP.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("read transient recovery reply: %v", err)
+		}
+		_, _, pay, _ := parseSocksUDPPacket(buf[:n])
+		if string(pay) != "ok:transient" {
+			t.Fatalf("got %q, want ok:transient", string(pay))
+		}
+		if got := sockNum.Load(); got != 2 {
+			t.Fatalf("expected socket rebuild on WriteTo failure (sockNum=%d)", got)
+		}
+
+		// Case B: Persistent WriteTo failure on a new target -> records "failed", NOT "direct"
+		failAll.Store(true)
+		pktB, _ := encodeSocksUDPPacket("93.184.216.35", 5353, []byte("fail-all"))
+		clientAppUDP.WriteTo(pktB, proxyClientUDP.addr)
+		select {
+		case <-write2Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for direct write retry")
+		}
+
+		clientCtrlCli.Close()
+		<-sessDone
+		clientAppUDP.Close()
+		directTarget.Close()
+
+		events := routeEvents.List("", "")
+		var sawDirectSuccess, sawFailed bool
+		for _, ev := range events {
+			if ev.HostPort == "93.184.216.35:5353" {
+				if ev.Action == "direct" {
+					sawDirectSuccess = true
+				}
+				if ev.Action == "failed" && ev.Reason == "direct-write-failed" {
+					sawFailed = true
+				}
+			}
+		}
+		if sawDirectSuccess {
+			t.Fatal("unexpected Action=direct recorded when WriteTo persistently failed")
+		}
+		if !sawFailed {
+			t.Fatalf("expected Action=failed Reason=direct-write-failed in events: %+v", events)
+		}
+	})
+}

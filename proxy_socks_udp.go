@@ -15,13 +15,15 @@ import (
 )
 
 const (
-	maxSocksUDPPacketSize      = 65535
-	defaultMaxSocksUDPSessions = 256
-	defaultSocksUDPIdleTimeout = 5 * time.Minute
-	defaultSocksUDPTargetTTL   = 3 * time.Minute
-	maxSocksUDPTargets         = 512
-	maxSocksUDPLoggedDst       = 256
-	deniedUDPLogInterval       = 5 * time.Second
+	maxSocksUDPPacketSize            = 65535
+	defaultMaxSocksUDPSessions       = 256
+	defaultSocksUDPIdleTimeout       = 5 * time.Minute
+	defaultSocksUDPTargetTTL         = 3 * time.Minute
+	maxSocksUDPTargets               = 512
+	maxSocksUDPLoggedDst             = 256
+	deniedUDPLogInterval             = 5 * time.Second
+	defaultSocksUDPUpstreamRetryBase = 500 * time.Millisecond
+	defaultSocksUDPUpstreamRetryMax  = 15 * time.Second
 )
 
 var (
@@ -316,7 +318,9 @@ type socksUDPSession struct {
 	resolveUDP      func(host string, port uint16) (net.Addr, error)
 	now             func() time.Time
 
-	idleTimeout time.Duration
+	idleTimeout       time.Duration
+	upstreamRetryBase time.Duration
+	upstreamRetryMax  time.Duration
 
 	clientAddrMu sync.RWMutex
 	clientAddr   net.Addr
@@ -325,9 +329,11 @@ type socksUDPSession struct {
 	directUDP     net.PacketConn
 	directTargets *udpTargetSet
 
-	upstreamMu    sync.Mutex
-	upstreamAssoc *socksUDPAssoc
-	upstreamUDP   net.PacketConn
+	upstreamMu         sync.Mutex
+	upstreamAssoc      *socksUDPAssoc
+	upstreamUDP        net.PacketConn
+	upstreamBackoff    time.Duration
+	upstreamRetryAfter time.Time
 
 	loggedMu  sync.Mutex
 	loggedDst map[string]bool
@@ -357,6 +363,8 @@ func newSocksUDPSession(clientConn net.Conn, clientUDP net.PacketConn, expectedC
 		resolveUDP:         defaultResolveUDPAddr,
 		now:                time.Now,
 		idleTimeout:        defaultSocksUDPIdleTimeout,
+		upstreamRetryBase:  defaultSocksUDPUpstreamRetryBase,
+		upstreamRetryMax:   defaultSocksUDPUpstreamRetryMax,
 		directTargets:      newUDPTargetSet(defaultSocksUDPTargetTTL, maxSocksUDPTargets),
 		loggedDst:          make(map[string]bool),
 		done:               make(chan struct{}),
@@ -392,10 +400,12 @@ func (s *socksUDPSession) close() {
 			s.clientUDP.Close()
 		}
 		s.directMu.Lock()
-		if s.directUDP != nil {
-			s.directUDP.Close()
-		}
+		directPC := s.directUDP
+		s.directUDP = nil
 		s.directMu.Unlock()
+		if directPC != nil {
+			directPC.Close()
+		}
 
 		s.upstreamMu.Lock()
 		upUDP := s.upstreamUDP
@@ -518,6 +528,19 @@ func (s *socksUDPSession) recordRateLimitedEvent(dstHost string, dstPort uint16,
 	})
 }
 
+func (s *socksUDPSession) resetDirect(target net.PacketConn) {
+	s.directMu.Lock()
+	if s.directUDP == nil || (target != nil && s.directUDP != target) {
+		s.directMu.Unlock()
+		return
+	}
+	pc := s.directUDP
+	s.directUDP = nil
+	s.directMu.Unlock()
+
+	_ = pc.Close()
+}
+
 func (s *socksUDPSession) getOrInitDirect() (net.PacketConn, error) {
 	s.directMu.Lock()
 	defer s.directMu.Unlock()
@@ -535,6 +558,39 @@ func (s *socksUDPSession) getOrInitDirect() (net.PacketConn, error) {
 	s.wg.Add(1)
 	go s.pumpDirectReplies(pc)
 	return pc, nil
+}
+
+func (s *socksUDPSession) noteUpstreamFailureLocked(now time.Time) {
+	base := s.upstreamRetryBase
+	if base <= 0 {
+		base = defaultSocksUDPUpstreamRetryBase
+	}
+	maxDelay := s.upstreamRetryMax
+	if maxDelay < base {
+		maxDelay = base
+	}
+	if s.upstreamBackoff <= 0 {
+		s.upstreamBackoff = base
+	} else {
+		s.upstreamBackoff *= 2
+		if s.upstreamBackoff > maxDelay {
+			s.upstreamBackoff = maxDelay
+		}
+	}
+	s.upstreamRetryAfter = now.Add(s.upstreamBackoff)
+}
+
+func (s *socksUDPSession) noteUpstreamFailure() {
+	s.upstreamMu.Lock()
+	s.noteUpstreamFailureLocked(s.now())
+	s.upstreamMu.Unlock()
+}
+
+func (s *socksUDPSession) resetUpstreamBackoff() {
+	s.upstreamMu.Lock()
+	s.upstreamBackoff = 0
+	s.upstreamRetryAfter = time.Time{}
+	s.upstreamMu.Unlock()
 }
 
 func (s *socksUDPSession) resetUpstream(target *socksUDPAssoc) {
@@ -573,15 +629,23 @@ func (s *socksUDPSession) getOrInitUpstream() (net.PacketConn, net.Addr, string,
 		}
 		return pc, assoc.relayAddr, srv, assoc, nil
 	}
+	now := s.now()
+	if !s.upstreamRetryAfter.IsZero() && now.Before(s.upstreamRetryAfter) {
+		wait := s.upstreamRetryAfter.Sub(now)
+		s.upstreamMu.Unlock()
+		return nil, nil, "", nil, fmt.Errorf("socks5 udp upstream in reconnect cooldown (%v remaining)", wait.Round(time.Millisecond))
+	}
 	s.upstreamMu.Unlock()
 
 	assoc, err := s.associateParent()
 	if err != nil {
+		s.noteUpstreamFailure()
 		return nil, nil, "", nil, err
 	}
 	pc, err := s.listenPacket("udp", ":0")
 	if err != nil {
 		assoc.Close()
+		s.noteUpstreamFailure()
 		return nil, nil, "", nil, err
 	}
 
@@ -629,24 +693,52 @@ func (s *socksUDPSession) getOrInitUpstream() (net.PacketConn, net.Addr, string,
 }
 
 func (s *socksUDPSession) sendViaUpstream(pkt []byte) (string, error) {
+	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		upPC, relayAddr, srvLabel, assoc, err := s.getOrInitUpstream()
 		if err != nil {
 			return "", err
 		}
 		if _, err = upPC.WriteTo(pkt, relayAddr); err == nil {
+			s.resetUpstreamBackoff()
 			return srvLabel, nil
 		}
+		lastErr = err
 		s.resetUpstream(assoc)
 		if s.isClosed() {
 			return "", err
 		}
 	}
+	s.noteUpstreamFailure()
+	if lastErr != nil {
+		return "", lastErr
+	}
 	return "", errors.New("socks5 udp upstream relay write failed")
+}
+
+func (s *socksUDPSession) sendViaDirect(payload []byte, dstAddr net.Addr) error {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		directPC, err := s.getOrInitDirect()
+		if err != nil {
+			return err
+		}
+		s.directTargets.record(dstAddr, s.now())
+		if _, err = directPC.WriteTo(payload, dstAddr); err == nil {
+			return nil
+		}
+		lastErr = err
+		s.resetDirect(directPC)
+		if s.isClosed() {
+			return err
+		}
+	}
+	return lastErr
 }
 
 func (s *socksUDPSession) pumpDirectReplies(pc net.PacketConn) {
 	defer s.wg.Done()
+	defer s.resetDirect(pc)
 	buf := udpBufPool.Get().([]byte)
 	defer udpBufPool.Put(buf)
 
@@ -778,6 +870,7 @@ func (s *socksUDPSession) run() {
 
 		hasParent := !parentProxy.empty()
 		decision := decideInitialRoute(siteInfo, hasParent)
+		fallbackFromProxy := false
 		if decision.mode == routeProxyOnly || decision.mode == routeProxyWithDirectFallback {
 			if hasParent {
 				if srvLabel, uerr := s.sendViaUpstream(buf[:n]); uerr == nil {
@@ -787,27 +880,29 @@ func (s *socksUDPSession) run() {
 					s.recordRateLimitedEvent(dstHost, dstPort, "failed", decision.reason, uerr.Error())
 					continue
 				}
+				fallbackFromProxy = true
 			} else if decision.mode == routeProxyOnly {
 				s.recordRateLimitedEvent(dstHost, dstPort, "failed", decision.reason, "no parent proxy")
 				continue
 			}
 		}
 
-		directPC, err := s.getOrInitDirect()
-		if err != nil {
-			continue
-		}
 		dstAddr, err := s.resolveUDP(dstHost, dstPort)
 		if err != nil {
+			s.recordRateLimitedEvent(dstHost, dstPort, "failed", "direct-resolve-failed", err.Error())
 			continue
 		}
-		s.directTargets.record(dstAddr, s.now())
+		if err := s.sendViaDirect(payload, dstAddr); err != nil {
+			s.recordRateLimitedEvent(dstHost, dstPort, "failed", "direct-write-failed", err.Error())
+			continue
+		}
 		reason := "direct"
 		if siteInfo.AlwaysDirect() {
 			reason = "always-direct"
+		} else if fallbackFromProxy {
+			reason = "blocked-fallback-direct"
 		}
 		s.recordEventOnce(&url, "direct", reason, "direct")
-		_, _ = directPC.WriteTo(payload, dstAddr)
 	}
 
 	s.close()
