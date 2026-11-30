@@ -91,7 +91,8 @@ cow -rc <path>  specify config file path
 | `alwaysProxy` | Always use parent proxy | `alwaysProxy = true` |
 | `userPasswd` | Client auth (HTTP & SOCKS5) | `userPasswd = user:pass` |
 | `allowedClient` | Allowed client IP/CIDR list | `allowedClient = 127.0.0.1, 192.168.1.0/24, ::1` |
-| `tunnelAllowedPort` | Allowed tunnel target ports | `tunnelAllowedPort = 80, 443` |
+| `tunnelAllowedPort` | Allowed TCP tunnel target ports (HTTP CONNECT / SOCKS5 CONNECT) | `tunnelAllowedPort = 80, 443` |
+| `udpAllowedPort` | Allowed SOCKS5 UDP target ports (unrestricted by default; supports ranges and `all`) | `udpAllowedPort = 53, 443, 10000-20000` |
 | `dialTimeout` | Dial timeout | `dialTimeout = 5s` |
 | `readTimeout` | Read timeout | `readTimeout = 10s` |
 | `raceDelay` | Staggered racing delay (`0` disables) | `raceDelay = 500ms` |

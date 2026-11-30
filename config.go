@@ -31,12 +31,88 @@ var defaultTunnelAllowedPort = []string{
 	"2401", "3690", "9418", // cvspserver, svn, git
 }
 
+type portRange struct {
+	min uint16
+	max uint16
+}
+
+type portAllowPolicy struct {
+	restrict bool
+	allowAll bool
+	ports    map[uint16]bool
+	ranges   []portRange
+}
+
+func (p *portAllowPolicy) Allows(port uint16) bool {
+	if port == 0 {
+		return false
+	}
+	if !p.restrict || p.allowAll {
+		return true
+	}
+	if p.ports[port] {
+		return true
+	}
+	for _, r := range p.ranges {
+		if port >= r.min && port <= r.max {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePortNumber(s string) (uint16, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n < 1 || n > 65535 {
+		return 0, fmt.Errorf("invalid port %q", s)
+	}
+	return uint16(n), nil
+}
+
+func parsePortAllowEntry(s string) (minPort, maxPort uint16, isAll bool, err error) {
+	token := strings.TrimSpace(s)
+	if token == "" {
+		return 0, 0, false, fmt.Errorf("empty port entry")
+	}
+	if strings.EqualFold(token, "all") || token == "*" {
+		return 0, 0, true, nil
+	}
+	if idx := strings.IndexByte(token, '-'); idx >= 0 {
+		startPort, err1 := parsePortNumber(token[:idx])
+		if err1 != nil {
+			return 0, 0, false, err1
+		}
+		endPort, err2 := parsePortNumber(token[idx+1:])
+		if err2 != nil {
+			return 0, 0, false, err2
+		}
+		if startPort > endPort {
+			return 0, 0, false, fmt.Errorf("invalid port range %q", token)
+		}
+		return startPort, endPort, false, nil
+	}
+	p, err := parsePortNumber(token)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return p, p, false, nil
+}
+
+func isTunnelPortAllowed(portStr string) bool {
+	return len(config.TunnelAllowedPort) == 0 || config.TunnelAllowedPort[portStr]
+}
+
+func isUDPPortAllowed(port uint16) bool {
+	return config.UDPAllowedPort.Allows(port)
+}
+
 type Config struct {
 	RcFile      string // config file
 	LogFile     string // path for log file
 	AlwaysProxy bool   // whether we should alwyas use parent proxy
 
-	TunnelAllowedPort map[string]bool // allowed ports to create tunnel
+	TunnelAllowedPort map[string]bool // allowed ports to create TCP tunnel
+	UDPAllowedPort    portAllowPolicy // allowed ports for SOCKS5 UDP relay (unrestricted unless configured)
 
 	// authenticate client
 	UserPasswd     string
@@ -94,6 +170,7 @@ func initConfig(rcFile string) {
 	for _, port := range defaultTunnelAllowedPort {
 		config.TunnelAllowedPort[port] = true
 	}
+	config.UDPAllowedPort = portAllowPolicy{}
 
 	config.EstimateTarget = defaultEstimateTarget
 }
@@ -372,6 +449,34 @@ func (p configParser) ParseTunnelAllowedPort(val string) {
 			Fatal("tunnel allowed ports", err)
 		}
 		config.TunnelAllowedPort[s] = true
+	}
+}
+
+func (p configParser) ParseUDPAllowedPort(val string) {
+	arr := strings.Split(val, ",")
+	for _, s := range arr {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		minPort, maxPort, isAll, err := parsePortAllowEntry(s)
+		if err != nil {
+			Fatal("udp allowed ports:", err)
+		}
+		if isAll {
+			config.UDPAllowedPort.allowAll = true
+			config.UDPAllowedPort.restrict = false
+			continue
+		}
+		config.UDPAllowedPort.restrict = true
+		if minPort == maxPort {
+			if config.UDPAllowedPort.ports == nil {
+				config.UDPAllowedPort.ports = make(map[uint16]bool)
+			}
+			config.UDPAllowedPort.ports[minPort] = true
+		} else {
+			config.UDPAllowedPort.ranges = append(config.UDPAllowedPort.ranges, portRange{min: minPort, max: maxPort})
+		}
 	}
 }
 

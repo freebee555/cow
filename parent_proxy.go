@@ -324,6 +324,10 @@ func (sp *socksParent) connect(url *URL) (net.Conn, error) {
 		c.Close()
 		return nil, err
 	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
 	debug.Println("connected to:", url.HostPort, "via socks server:", sp.server)
 	return socksConn{c, sp}, nil
 }
@@ -509,6 +513,10 @@ func (sp *socksParent) associateUDP() (*socksUDPAssoc, error) {
 	if err := c.SetDeadline(zeroTime); err != nil {
 		c.Close()
 		return nil, err
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
 	relayAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(relayHost, strconv.Itoa(int(relayPort))))

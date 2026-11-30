@@ -78,6 +78,55 @@ func TestTunnelAllowedPort(t *testing.T) {
 	}
 }
 
+func TestUDPAllowedPort(t *testing.T) {
+	origConfig := config
+	defer func() { config = origConfig }()
+
+	// Unrestricted by default
+	initConfig("")
+	for _, p := range []uint16{53, 443, 1900, 3478, 55555} {
+		if !isUDPPortAllowed(p) {
+			t.Fatalf("expected UDP port %d allowed by default", p)
+		}
+	}
+	if isUDPPortAllowed(0) {
+		t.Fatal("expected UDP port 0 rejected")
+	}
+
+	// Explicit restriction with single ports and ranges (union across lines)
+	parser := configParser{}
+	parser.ParseUDPAllowedPort("53, 443")
+	parser.ParseUDPAllowedPort("10000-10005, 3478")
+
+	cases := []struct {
+		port    uint16
+		allowed bool
+	}{
+		{0, false},
+		{22, false},
+		{53, true},
+		{80, false},
+		{443, true},
+		{3478, true},
+		{9999, false},
+		{10000, true},
+		{10003, true},
+		{10005, true},
+		{10006, false},
+	}
+	for _, tc := range cases {
+		if got := isUDPPortAllowed(tc.port); got != tc.allowed {
+			t.Errorf("isUDPPortAllowed(%d) = %v, want %v", tc.port, got, tc.allowed)
+		}
+	}
+
+	// Wildcard / all overrides restriction
+	parser.ParseUDPAllowedPort("all")
+	if !isUDPPortAllowed(12345) {
+		t.Fatal("expected UDP port allowed after udpAllowedPort = all")
+	}
+}
+
 func TestParseProxy(t *testing.T) {
 	origParent := parentProxy
 	defer func() { parentProxy = origParent }()

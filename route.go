@@ -163,6 +163,41 @@ func blockedReason(siteInfo *VisitCnt) string {
 	return "learned-blocked"
 }
 
+type routeMode uint8
+
+const (
+	routeDirect routeMode = iota
+	routeProxyOnly
+	routeProxyWithDirectFallback
+)
+
+type routeDecision struct {
+	mode   routeMode
+	reason string
+}
+
+// decideInitialRoute computes the shared initial routing policy used by both
+// TCP/HTTP tunnels and SOCKS5 UDP associations so flags like alwaysProxy,
+// alwaysBlocked, tempBlocked, and alwaysDirect behave consistently.
+func decideInitialRoute(siteInfo *VisitCnt, hasParent bool) routeDecision {
+	if config.AlwaysProxy {
+		return routeDecision{mode: routeProxyOnly, reason: "always-proxy"}
+	}
+	if siteInfo != nil && siteInfo.AsBlocked() && hasParent {
+		if siteInfo.AlwaysBlocked() || siteInfo.AsTempBlocked() {
+			return routeDecision{mode: routeProxyOnly, reason: blockedReason(siteInfo)}
+		}
+		return routeDecision{mode: routeProxyWithDirectFallback, reason: blockedReason(siteInfo)}
+	}
+	if siteInfo != nil && siteInfo.AlwaysDirect() {
+		return routeDecision{mode: routeDirect, reason: "always-direct"}
+	}
+	if !hasParent {
+		return routeDecision{mode: routeDirect, reason: "no-parent"}
+	}
+	return routeDecision{mode: routeDirect, reason: "direct"}
+}
+
 func routeConnect(url *URL, siteInfo *VisitCnt) (srvconn net.Conn, err error) {
 	return routeConnectWithMeta(url, siteInfo, "", "")
 }
@@ -194,16 +229,19 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 		routeEvents.Record(ev)
 	}()
 
-	if config.AlwaysProxy {
-		action, reason = "proxy", "always-proxy"
+	hasParent := !parentProxy.empty()
+	decision := decideInitialRoute(siteInfo, hasParent)
+	switch decision.mode {
+	case routeProxyOnly:
+		reason = decision.reason
 		if protocol == "SOCKS5-RETRY" {
 			action = "retry-proxy"
+		} else {
+			action = "proxy"
 		}
 		return parentProxy.connect(url)
-	}
-
-	if siteInfo.AsBlocked() && !parentProxy.empty() {
-		reason = blockedReason(siteInfo)
+	case routeProxyWithDirectFallback:
+		reason = decision.reason
 		if protocol == "SOCKS5-RETRY" {
 			action = "retry-proxy"
 		} else {
@@ -212,20 +250,12 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 		if srvconn, err = parentProxy.connect(url); err == nil {
 			return
 		}
-		if siteInfo.AlwaysBlocked() || siteInfo.AsTempBlocked() {
-			return nil, err
-		}
 		action, reason = "direct", "blocked-fallback-direct"
 		return directDialer(url, siteInfo)
 	}
 
-	if parentProxy.empty() || siteInfo.AlwaysDirect() {
-		action = "direct"
-		if siteInfo.AlwaysDirect() {
-			reason = "always-direct"
-		} else {
-			reason = "no-parent"
-		}
+	if decision.reason == "always-direct" || decision.reason == "no-parent" {
+		action, reason = "direct", decision.reason
 		return directDialer(url, siteInfo)
 	}
 

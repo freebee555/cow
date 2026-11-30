@@ -91,7 +91,8 @@ cow -rc /path/to/rc  指定配置文件路径
 | `alwaysProxy` | 始终使用二级代理 | `alwaysProxy = true` |
 | `userPasswd` | 客户端认证（HTTP 与 SOCKS5） | `userPasswd = user:pass` |
 | `allowedClient` | 允许免认证的客户端 IP/CIDR | `allowedClient = 127.0.0.1, 192.168.1.0/24, ::1` |
-| `tunnelAllowedPort` | 隧道允许的目标端口 | `tunnelAllowedPort = 80, 443` |
+| `tunnelAllowedPort` | TCP 隧道允许的目标端口（HTTP CONNECT / SOCKS5 CONNECT） | `tunnelAllowedPort = 80, 443` |
+| `udpAllowedPort` | SOCKS5 UDP 允许的目标端口（默认不限制，支持端口段与 `all`） | `udpAllowedPort = 53, 443, 10000-20000` |
 | `dialTimeout` | 连接超时 | `dialTimeout = 5s` |
 | `readTimeout` | 读取超时 | `readTimeout = 10s` |
 | `raceDelay` | 错峰竞速延迟（`0` 关闭） | `raceDelay = 500ms` |

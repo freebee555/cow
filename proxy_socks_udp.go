@@ -6,12 +6,47 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
-const maxSocksUDPPacketSize = 65535
+const (
+	maxSocksUDPPacketSize      = 65535
+	defaultMaxSocksUDPSessions = 256
+	defaultSocksUDPIdleTimeout = 5 * time.Minute
+	defaultSocksUDPTargetTTL   = 3 * time.Minute
+	maxSocksUDPTargets         = 512
+	maxSocksUDPLoggedDst       = 256
+	deniedUDPLogInterval       = 5 * time.Second
+)
+
+var (
+	activeSocksUDPSessions atomic.Int64
+	maxSocksUDPSessions    int64 = defaultMaxSocksUDPSessions
+	udpBufPool                   = sync.Pool{
+		New: func() any { return make([]byte, maxSocksUDPPacketSize) },
+	}
+)
+
+func acquireSocksUDPSessionSlot() bool {
+	for {
+		cur := activeSocksUDPSessions.Load()
+		if maxSocksUDPSessions > 0 && cur >= maxSocksUDPSessions {
+			return false
+		}
+		if activeSocksUDPSessions.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func releaseSocksUDPSessionSlot() {
+	activeSocksUDPSessions.Add(-1)
+}
 
 // parseSocksUDPPacket parses an RFC 1928 §7 UDP request/response datagram:
 // RSV(2) + FRAG(1) + ATYP(1) + DST.ADDR + DST.PORT(2) + DATA.
@@ -137,11 +172,31 @@ func extractAddrIPPort(addr net.Addr) (net.IP, uint16) {
 	}
 }
 
+func addrToAddrPort(addr net.Addr) (netip.AddrPort, bool) {
+	ip, port := extractAddrIPPort(addr)
+	if ip == nil || port == 0 {
+		return netip.AddrPort{}, false
+	}
+	na, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(na.Unmap(), port), true
+}
+
 func handleSocksUDPAssociate(clientConn net.Conn, atyp byte) {
-	if _, _, ok := readSocksAddr(clientConn, atyp, true); !ok {
+	_, reqPort, ok := readSocksAddr(clientConn, atyp, true)
+	if !ok {
 		sendSocksReply(clientConn, 0x08)
 		return
 	}
+
+	if !acquireSocksUDPSessionSlot() {
+		errl.Printf("socks5 udp associate rejected: active sessions reached limit (%d)\n", maxSocksUDPSessions)
+		sendSocksReply(clientConn, 0x01)
+		return
+	}
+	defer releaseSocksUDPSessionSlot()
 
 	localIP, _ := extractAddrIPPort(clientConn.LocalAddr())
 	bindAddr := ":0"
@@ -162,30 +217,113 @@ func handleSocksUDPAssociate(clientConn net.Conn, atyp byte) {
 	}
 
 	clientConn.SetDeadline(zeroTime)
+	if tc, ok := clientConn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
 	if err := sendSocksAddrReply(clientConn, 0x00, boundIP, boundPort); err != nil {
 		clientUDP.Close()
 		return
 	}
 
 	expectedIP, _ := extractAddrIPPort(clientConn.RemoteAddr())
-	sess := newSocksUDPSession(clientConn, clientUDP, expectedIP)
+	sess := newSocksUDPSession(clientConn, clientUDP, expectedIP, reqPort)
 	sess.run()
 }
 
+type udpTargetSet struct {
+	mu         sync.Mutex
+	entries    map[netip.AddrPort]time.Time
+	ttl        time.Duration
+	maxEntries int
+}
+
+func newUDPTargetSet(ttl time.Duration, maxEntries int) *udpTargetSet {
+	return &udpTargetSet{
+		entries:    make(map[netip.AddrPort]time.Time),
+		ttl:        ttl,
+		maxEntries: maxEntries,
+	}
+}
+
+func (ts *udpTargetSet) record(addr net.Addr, now time.Time) {
+	ap, ok := addrToAddrPort(addr)
+	if !ok {
+		return
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.entries == nil {
+		ts.entries = make(map[netip.AddrPort]time.Time)
+	}
+	if _, exists := ts.entries[ap]; !exists && ts.maxEntries > 0 && len(ts.entries) >= ts.maxEntries {
+		if ts.ttl > 0 {
+			for k, t := range ts.entries {
+				if now.Sub(t) > ts.ttl {
+					delete(ts.entries, k)
+				}
+			}
+		}
+		if len(ts.entries) >= ts.maxEntries {
+			var oldestKey netip.AddrPort
+			var oldestTime time.Time
+			first := true
+			for k, t := range ts.entries {
+				if first || t.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = t
+					first = false
+				}
+			}
+			if !first {
+				delete(ts.entries, oldestKey)
+			}
+		}
+	}
+	ts.entries[ap] = now
+}
+
+func (ts *udpTargetSet) contains(addr net.Addr, now time.Time) bool {
+	ap, ok := addrToAddrPort(addr)
+	if !ok {
+		return false
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.entries == nil {
+		return false
+	}
+	t, exists := ts.entries[ap]
+	if !exists {
+		return false
+	}
+	if ts.ttl > 0 && now.Sub(t) > ts.ttl {
+		delete(ts.entries, ap)
+		return false
+	}
+	ts.entries[ap] = now
+	return true
+}
+
 type socksUDPSession struct {
-	clientConn       net.Conn
-	clientUDP        net.PacketConn
-	expectedClientIP net.IP
+	clientConn         net.Conn
+	clientUDP          net.PacketConn
+	expectedClientIP   net.IP
+	expectedClientPort uint16
 
 	listenPacket    func(network, address string) (net.PacketConn, error)
 	associateParent func() (*socksUDPAssoc, error)
 	resolveUDP      func(host string, port uint16) (net.Addr, error)
+	now             func() time.Time
+
+	idleTimeout time.Duration
 
 	clientAddrMu sync.RWMutex
 	clientAddr   net.Addr
 
-	directMu  sync.Mutex
-	directUDP net.PacketConn
+	directMu      sync.Mutex
+	directUDP     net.PacketConn
+	directTargets *udpTargetSet
 
 	upstreamMu    sync.Mutex
 	upstreamAssoc *socksUDPAssoc
@@ -193,6 +331,11 @@ type socksUDPSession struct {
 
 	loggedMu  sync.Mutex
 	loggedDst map[string]bool
+
+	deniedLogMu   sync.Mutex
+	lastDeniedLog time.Time
+
+	lastActivity atomic.Int64
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -203,17 +346,31 @@ func defaultResolveUDPAddr(host string, port uint16) (net.Addr, error) {
 	return net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 }
 
-func newSocksUDPSession(clientConn net.Conn, clientUDP net.PacketConn, expectedClientIP net.IP) *socksUDPSession {
-	return &socksUDPSession{
-		clientConn:       clientConn,
-		clientUDP:        clientUDP,
-		expectedClientIP: expectedClientIP,
-		listenPacket:     net.ListenPacket,
-		associateParent:  parentProxy.associateUDP,
-		resolveUDP:       defaultResolveUDPAddr,
-		loggedDst:        make(map[string]bool),
-		done:             make(chan struct{}),
+func newSocksUDPSession(clientConn net.Conn, clientUDP net.PacketConn, expectedClientIP net.IP, expectedClientPort uint16) *socksUDPSession {
+	s := &socksUDPSession{
+		clientConn:         clientConn,
+		clientUDP:          clientUDP,
+		expectedClientIP:   expectedClientIP,
+		expectedClientPort: expectedClientPort,
+		listenPacket:       net.ListenPacket,
+		associateParent:    parentProxy.associateUDP,
+		resolveUDP:         defaultResolveUDPAddr,
+		now:                time.Now,
+		idleTimeout:        defaultSocksUDPIdleTimeout,
+		directTargets:      newUDPTargetSet(defaultSocksUDPTargetTTL, maxSocksUDPTargets),
+		loggedDst:          make(map[string]bool),
+		done:               make(chan struct{}),
 	}
+	s.touch()
+	return s
+}
+
+func (s *socksUDPSession) touch() {
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	s.lastActivity.Store(nowFn().UnixNano())
 }
 
 func (s *socksUDPSession) isClosed() bool {
@@ -241,13 +398,18 @@ func (s *socksUDPSession) close() {
 		s.directMu.Unlock()
 
 		s.upstreamMu.Lock()
-		if s.upstreamUDP != nil {
-			s.upstreamUDP.Close()
-		}
-		if s.upstreamAssoc != nil {
-			s.upstreamAssoc.Close()
-		}
+		upUDP := s.upstreamUDP
+		upAssoc := s.upstreamAssoc
+		s.upstreamUDP = nil
+		s.upstreamAssoc = nil
 		s.upstreamMu.Unlock()
+
+		if upUDP != nil {
+			upUDP.Close()
+		}
+		if upAssoc != nil {
+			upAssoc.Close()
+		}
 	})
 }
 
@@ -258,16 +420,63 @@ func (s *socksUDPSession) getClientAddr() net.Addr {
 	return a
 }
 
-func (s *socksUDPSession) setClientAddr(a net.Addr) {
+func (s *socksUDPSession) isAllowedClientSource(srcAddr net.Addr) bool {
+	srcIP, srcPort := extractAddrIPPort(srcAddr)
+	if srcPort == 0 {
+		return false
+	}
+	if s.expectedClientIP != nil && (srcIP == nil || !srcIP.Equal(s.expectedClientIP)) {
+		return false
+	}
+	if s.expectedClientPort != 0 && srcPort != s.expectedClientPort {
+		return false
+	}
+
+	s.clientAddrMu.RLock()
+	pinned := s.clientAddr
+	s.clientAddrMu.RUnlock()
+	if pinned == nil {
+		return true
+	}
+	pinnedIP, pinnedPort := extractAddrIPPort(pinned)
+	if srcPort != pinnedPort {
+		return false
+	}
+	if pinnedIP != nil && (srcIP == nil || !srcIP.Equal(pinnedIP)) {
+		return false
+	}
+	return true
+}
+
+func (s *socksUDPSession) pinClientAddr(srcAddr net.Addr) bool {
+	srcIP, srcPort := extractAddrIPPort(srcAddr)
+	if srcPort == 0 {
+		return false
+	}
 	s.clientAddrMu.Lock()
-	s.clientAddr = a
-	s.clientAddrMu.Unlock()
+	defer s.clientAddrMu.Unlock()
+	if s.clientAddr == nil {
+		s.clientAddr = srcAddr
+		return true
+	}
+	pinnedIP, pinnedPort := extractAddrIPPort(s.clientAddr)
+	if srcPort != pinnedPort {
+		return false
+	}
+	if pinnedIP != nil && (srcIP == nil || !srcIP.Equal(pinnedIP)) {
+		return false
+	}
+	return true
 }
 
 func (s *socksUDPSession) recordEventOnce(url *URL, action, reason, upstream string) {
 	key := url.HostPort + "|" + action
 	s.loggedMu.Lock()
 	if s.loggedDst[key] {
+		s.loggedMu.Unlock()
+		return
+	}
+	if len(s.loggedDst) >= maxSocksUDPLoggedDst {
 		s.loggedMu.Unlock()
 		return
 	}
@@ -283,6 +492,29 @@ func (s *socksUDPSession) recordEventOnce(url *URL, action, reason, upstream str
 		Action:   action,
 		Reason:   reason,
 		Upstream: upstream,
+	})
+}
+
+func (s *socksUDPSession) recordRateLimitedEvent(dstHost string, dstPort uint16, action, reason, errMsg string) {
+	now := s.now()
+	s.deniedLogMu.Lock()
+	if !s.lastDeniedLog.IsZero() && now.Sub(s.lastDeniedLog) < deniedUDPLogInterval {
+		s.deniedLogMu.Unlock()
+		return
+	}
+	s.lastDeniedLog = now
+	s.deniedLogMu.Unlock()
+
+	hostPort := net.JoinHostPort(dstHost, strconv.Itoa(int(dstPort)))
+	routeEvents.Record(RouteEvent{
+		Protocol: "SOCKS5-UDP",
+		Host:     dstHost,
+		HostPort: hostPort,
+		Domain:   host2Domain(dstHost),
+		Client:   remoteHost(s.clientConn.RemoteAddr()),
+		Action:   action,
+		Reason:   reason,
+		Error:    errMsg,
 	})
 }
 
@@ -305,46 +537,126 @@ func (s *socksUDPSession) getOrInitDirect() (net.PacketConn, error) {
 	return pc, nil
 }
 
-func (s *socksUDPSession) getOrInitUpstream() (net.PacketConn, net.Addr, string, error) {
+func (s *socksUDPSession) resetUpstream(target *socksUDPAssoc) {
 	s.upstreamMu.Lock()
-	defer s.upstreamMu.Unlock()
+	if s.upstreamAssoc == nil || (target != nil && s.upstreamAssoc != target) {
+		s.upstreamMu.Unlock()
+		return
+	}
+	assoc := s.upstreamAssoc
+	pc := s.upstreamUDP
+	s.upstreamAssoc = nil
+	s.upstreamUDP = nil
+	s.upstreamMu.Unlock()
+
+	if pc != nil {
+		_ = pc.Close()
+	}
+	if assoc != nil {
+		_ = assoc.Close()
+	}
+}
+
+func (s *socksUDPSession) getOrInitUpstream() (net.PacketConn, net.Addr, string, *socksUDPAssoc, error) {
+	s.upstreamMu.Lock()
 	if s.isClosed() {
-		return nil, nil, "", errors.New("socks5 udp session closed")
+		s.upstreamMu.Unlock()
+		return nil, nil, "", nil, errors.New("socks5 udp session closed")
 	}
 	if s.upstreamUDP != nil && s.upstreamAssoc != nil {
+		pc := s.upstreamUDP
+		assoc := s.upstreamAssoc
+		s.upstreamMu.Unlock()
 		srv := ""
-		if s.upstreamAssoc.parent != nil {
-			srv = s.upstreamAssoc.parent.server
+		if assoc.parent != nil {
+			srv = assoc.parent.server
 		}
-		return s.upstreamUDP, s.upstreamAssoc.relayAddr, srv, nil
+		return pc, assoc.relayAddr, srv, assoc, nil
 	}
+	s.upstreamMu.Unlock()
+
 	assoc, err := s.associateParent()
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", nil, err
 	}
 	pc, err := s.listenPacket("udp", ":0")
 	if err != nil {
 		assoc.Close()
-		return nil, nil, "", err
+		return nil, nil, "", nil, err
+	}
+
+	s.upstreamMu.Lock()
+	if s.isClosed() {
+		s.upstreamMu.Unlock()
+		_ = pc.Close()
+		_ = assoc.Close()
+		return nil, nil, "", nil, errors.New("socks5 udp session closed")
+	}
+	if s.upstreamUDP != nil && s.upstreamAssoc != nil {
+		existingPC := s.upstreamUDP
+		existingAssoc := s.upstreamAssoc
+		s.upstreamMu.Unlock()
+		_ = pc.Close()
+		_ = assoc.Close()
+		srv := ""
+		if existingAssoc.parent != nil {
+			srv = existingAssoc.parent.server
+		}
+		return existingPC, existingAssoc.relayAddr, srv, existingAssoc, nil
 	}
 	s.upstreamAssoc = assoc
 	s.upstreamUDP = pc
 	s.wg.Add(1)
-	go s.pumpUpstreamReplies(pc, assoc.relayAddr)
+	if assoc.ctrlConn != nil {
+		s.wg.Add(1)
+	}
+	s.upstreamMu.Unlock()
+
+	go s.pumpUpstreamReplies(pc, assoc.relayAddr, assoc)
+	if assoc.ctrlConn != nil {
+		go func(a *socksUDPAssoc) {
+			defer s.wg.Done()
+			_, _ = io.Copy(io.Discard, a.ctrlConn)
+			s.resetUpstream(a)
+		}(assoc)
+	}
+
 	srv := ""
 	if assoc.parent != nil {
 		srv = assoc.parent.server
 	}
-	return pc, assoc.relayAddr, srv, nil
+	return pc, assoc.relayAddr, srv, assoc, nil
+}
+
+func (s *socksUDPSession) sendViaUpstream(pkt []byte) (string, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		upPC, relayAddr, srvLabel, assoc, err := s.getOrInitUpstream()
+		if err != nil {
+			return "", err
+		}
+		if _, err = upPC.WriteTo(pkt, relayAddr); err == nil {
+			return srvLabel, nil
+		}
+		s.resetUpstream(assoc)
+		if s.isClosed() {
+			return "", err
+		}
+	}
+	return "", errors.New("socks5 udp upstream relay write failed")
 }
 
 func (s *socksUDPSession) pumpDirectReplies(pc net.PacketConn) {
 	defer s.wg.Done()
-	buf := make([]byte, maxSocksUDPPacketSize)
+	buf := udpBufPool.Get().([]byte)
+	defer udpBufPool.Put(buf)
+
 	for {
 		n, remoteAddr, err := pc.ReadFrom(buf)
 		if err != nil {
 			return
+		}
+		if !s.directTargets.contains(remoteAddr, s.now()) {
+			continue
 		}
 		cliAddr := s.getClientAddr()
 		if cliAddr == nil {
@@ -358,24 +670,30 @@ func (s *socksUDPSession) pumpDirectReplies(pc net.PacketConn) {
 		if err != nil {
 			continue
 		}
+		s.touch()
 		_, _ = s.clientUDP.WriteTo(pkt, cliAddr)
 	}
 }
 
-func (s *socksUDPSession) pumpUpstreamReplies(pc net.PacketConn, expectedRelay net.Addr) {
+func (s *socksUDPSession) pumpUpstreamReplies(pc net.PacketConn, expectedRelay net.Addr, assoc *socksUDPAssoc) {
 	defer s.wg.Done()
-	buf := make([]byte, maxSocksUDPPacketSize)
-	expIP, _ := extractAddrIPPort(expectedRelay)
+	defer s.resetUpstream(assoc)
+
+	buf := udpBufPool.Get().([]byte)
+	defer udpBufPool.Put(buf)
+
+	expIP, expPort := extractAddrIPPort(expectedRelay)
 	for {
 		n, fromAddr, err := pc.ReadFrom(buf)
 		if err != nil {
 			return
 		}
-		if expIP != nil {
-			fromIP, _ := extractAddrIPPort(fromAddr)
-			if fromIP != nil && !fromIP.Equal(expIP) {
-				continue
-			}
+		fromIP, fromPort := extractAddrIPPort(fromAddr)
+		if expIP != nil && (fromIP == nil || !fromIP.Equal(expIP)) {
+			continue
+		}
+		if expPort != 0 && fromPort != expPort {
+			continue
 		}
 		cliAddr := s.getClientAddr()
 		if cliAddr == nil {
@@ -384,6 +702,7 @@ func (s *socksUDPSession) pumpUpstreamReplies(pc net.PacketConn, expectedRelay n
 		if _, _, _, err := parseSocksUDPPacket(buf[:n]); err != nil {
 			continue
 		}
+		s.touch()
 		_, _ = s.clientUDP.WriteTo(buf[:n], cliAddr)
 	}
 }
@@ -397,42 +716,79 @@ func (s *socksUDPSession) run() {
 		s.close()
 	}()
 
-	buf := make([]byte, maxSocksUDPPacketSize)
+	if s.idleTimeout > 0 {
+		tickInterval := s.idleTimeout / 2
+		if tickInterval > 30*time.Second {
+			tickInterval = 30 * time.Second
+		}
+		if tickInterval < 10*time.Millisecond {
+			tickInterval = 10 * time.Millisecond
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			ticker := time.NewTicker(tickInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-s.done:
+					return
+				case now := <-ticker.C:
+					last := time.Unix(0, s.lastActivity.Load())
+					if now.Sub(last) >= s.idleTimeout {
+						debug.Printf("socks5 udp session idle for %v, closing\n", s.idleTimeout)
+						s.close()
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	buf := udpBufPool.Get().([]byte)
+	defer udpBufPool.Put(buf)
+
 	for {
 		n, srcAddr, err := s.clientUDP.ReadFrom(buf)
 		if err != nil {
 			break
 		}
-		if s.expectedClientIP != nil {
-			srcIP, _ := extractAddrIPPort(srcAddr)
-			if srcIP == nil || !srcIP.Equal(s.expectedClientIP) {
-				continue
-			}
+		if !s.isAllowedClientSource(srcAddr) {
+			continue
 		}
-		s.setClientAddr(srcAddr)
 
 		dstHost, dstPort, payload, err := parseSocksUDPPacket(buf[:n])
 		if err != nil {
 			continue
 		}
+		if !s.pinClientAddr(srcAddr) {
+			continue
+		}
+
+		if !isUDPPortAllowed(dstPort) {
+			s.recordRateLimitedEvent(dstHost, dstPort, "failed", "udp-port-denied", "port not allowed by udpAllowedPort")
+			continue
+		}
+
+		s.touch()
 
 		var url URL
 		url.ParseHostPort(net.JoinHostPort(dstHost, strconv.Itoa(int(dstPort))))
 		siteInfo := siteStat.GetVisitCnt(&url)
 
-		useProxy := !parentProxy.empty() && (config.AlwaysProxy || siteInfo.AsBlocked())
-		if useProxy {
-			upPC, relayAddr, srvLabel, err := s.getOrInitUpstream()
-			if err == nil {
-				reason := blockedReason(siteInfo)
-				if config.AlwaysProxy {
-					reason = "always-proxy"
+		hasParent := !parentProxy.empty()
+		decision := decideInitialRoute(siteInfo, hasParent)
+		if decision.mode == routeProxyOnly || decision.mode == routeProxyWithDirectFallback {
+			if hasParent {
+				if srvLabel, uerr := s.sendViaUpstream(buf[:n]); uerr == nil {
+					s.recordEventOnce(&url, "proxy", decision.reason, srvLabel)
+					continue
+				} else if decision.mode == routeProxyOnly {
+					s.recordRateLimitedEvent(dstHost, dstPort, "failed", decision.reason, uerr.Error())
+					continue
 				}
-				s.recordEventOnce(&url, "proxy", reason, srvLabel)
-				_, _ = upPC.WriteTo(buf[:n], relayAddr)
-				continue
-			}
-			if config.AlwaysProxy || siteInfo.AlwaysBlocked() || siteInfo.AsTempBlocked() {
+			} else if decision.mode == routeProxyOnly {
+				s.recordRateLimitedEvent(dstHost, dstPort, "failed", decision.reason, "no parent proxy")
 				continue
 			}
 		}
@@ -445,6 +801,7 @@ func (s *socksUDPSession) run() {
 		if err != nil {
 			continue
 		}
+		s.directTargets.record(dstAddr, s.now())
 		reason := "direct"
 		if siteInfo.AlwaysDirect() {
 			reason = "always-direct"

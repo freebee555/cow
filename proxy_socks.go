@@ -119,7 +119,7 @@ func handleSocksConnection(clientConn net.Conn) {
 	var url URL
 	url.ParseHostPort(hostPort)
 
-	if len(config.TunnelAllowedPort) > 0 && !config.TunnelAllowedPort[url.Port] {
+	if !isTunnelPortAllowed(url.Port) {
 		sendSocksReply(clientConn, 0x02)
 		return
 	}
