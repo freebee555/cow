@@ -1,0 +1,15 @@
+[Unit]
+Description=COW Smart HTTP/SOCKS5 Proxy and Web Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cow -rc /etc/cow/rc
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

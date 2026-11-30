@@ -63,6 +63,10 @@ type Config struct {
 	PrintVer        bool
 	EstimateTimeout bool   // Whether to run estimateTimeout().
 	EstimateTarget  string // Timeout estimate target site.
+
+	// remote-friendly embedded web status & override dashboard
+	WebAddr string
+	WebAuth string
 }
 
 var config Config
@@ -108,6 +112,8 @@ func parseCmdLineConfig() *Config {
 	flag.StringVar(&c.LogFile, "logFile", "", "write output to file")
 	flag.BoolVar(&c.PrintVer, "version", false, "print version")
 	flag.BoolVar(&c.EstimateTimeout, "estimate", true, "enable/disable estimate timeout")
+	flag.StringVar(&c.WebAddr, "web", "", "web dashboard listen address (e.g. 0.0.0.0:7778)")
+	flag.StringVar(&c.WebAuth, "webAuth", "", "web dashboard HTTP Basic auth (user:password)")
 
 	flag.Parse()
 
@@ -452,6 +458,20 @@ func (p configParser) ParseEstimateTarget(val string) {
 	config.EstimateTarget = val
 }
 
+func (p configParser) ParseWebAddr(val string) {
+	if err := checkServerAddr(val); err != nil {
+		Fatal("webAddr invalid:", err)
+	}
+	config.WebAddr = val
+}
+
+func (p configParser) ParseWebAuth(val string) {
+	if !isUserPasswdValid(val) {
+		Fatal("webAuth syntax wrong, should be user:password")
+	}
+	config.WebAuth = val
+}
+
 // overrideConfig should contain options from command line to override options
 // in config file.
 func parseConfig(rc string, override *Config) {
@@ -607,5 +627,13 @@ func checkConfig() {
 	// listenAddr must be handled first, as addrInPAC dependends on this.
 	if listenProxy == nil {
 		listenProxy = []Proxy{newHttpProxy(defaultListenAddr, "")}
+	}
+	if config.WebAddr != "" {
+		if err := checkServerAddr(config.WebAddr); err != nil {
+			Fatal("webAddr invalid:", err)
+		}
+	}
+	if config.WebAuth != "" && !isUserPasswdValid(config.WebAuth) {
+		Fatal("webAuth syntax wrong, should be user:password")
 	}
 }

@@ -13,6 +13,7 @@ Current version: 0.11.0 (modernized)
 - **PAC auto-generation** — directly accessible domains are added to PAC for faster browsing
 - **Built-in domain lists** — common Chinese direct-access sites (social, video, banking, shopping)
 - **Client authentication** — IPv4/IPv6 CIDR allowlist and username/password auth (HTTP & SOCKS5)
+- **Embedded Web Status & Override Dashboard** — compiled directly into the single `cow` binary (zero Docker / external assets), ideal for remote servers or routers to inspect live routing decisions and override misclassified domains in 1 click
 
 ## Differences from upstream
 
@@ -97,6 +98,24 @@ cow -rc <path>  specify config file path
 | `logFile` | Log file path | `logFile = /var/log/cow.log` |
 | `detectSSLErr` | Detect SSL errors | `detectSSLErr = true` |
 | `estimateTarget` | Timeout estimation target | `estimateTarget = connect.rom.miui.com/generate_204` |
+| `webAddr` | Embedded Web dashboard address | `webAddr = 0.0.0.0:7778` |
+| `webAuth` | Web dashboard Basic auth | `webAuth = admin:secret` |
+
+### Remote Deployment (No Docker)
+
+The Web UI is embedded into the single `cow` binary with zero external dependencies:
+
+1. **Direct single-binary launch** (Linux server, router, macOS, Windows):
+   ```bash
+   ./cow -rc ~/.cow/rc -web 0.0.0.0:7778 -webAuth admin:yourpassword
+   ```
+   Open `http://<remote-host-ip>:7778` in any browser to inspect decisions and override domains immediately.
+
+2. **One-command Linux systemd install** (using [install-service.sh](script/install-service.sh) and [cow.service](doc/systemd/cow.service)):
+   ```bash
+   sudo ./script/install-service.sh --binary ./cow-0.11.0-linux-amd64 --proxy socks5://127.0.0.1:1080
+   ```
+   This installs `/usr/local/bin/cow`, initializes `/etc/cow/rc` with a generated `webAuth` password, and enables the `cow.service` unit (`systemctl reload cow` reloads rules without dropping connections).
 
 ## Manual blocked/direct sites
 

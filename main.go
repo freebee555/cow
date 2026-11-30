@@ -73,6 +73,10 @@ func main() {
 	for _, proxy := range listenProxy {
 		go proxy.Serve(&wg, quit)
 	}
+	if config.WebAddr != "" {
+		wg.Add(1)
+		go startWebServer(&wg, quit)
+	}
 
 	wg.Wait()
 	connPool.CloseAll()

@@ -111,3 +111,19 @@ func TestParseProxy(t *testing.T) {
 		t.Errorf("socks auth parse got (%q, %q, %q)", sp.server, sp.user, sp.passwd)
 	}
 }
+
+func TestParseWebConfig(t *testing.T) {
+	origConfig := config
+	defer func() { config = origConfig }()
+
+	var parser configParser
+	parser.ParseWebAddr("0.0.0.0:7778")
+	parser.ParseWebAuth("admin:s3cret:extra")
+
+	if config.WebAddr != "0.0.0.0:7778" {
+		t.Errorf("WebAddr = %q, want 0.0.0.0:7778", config.WebAddr)
+	}
+	if config.WebAuth != "admin:s3cret:extra" {
+		t.Errorf("WebAuth = %q, want admin:s3cret:extra", config.WebAuth)
+	}
+}

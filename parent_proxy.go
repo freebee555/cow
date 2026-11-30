@@ -64,9 +64,17 @@ type ParentWithFail struct {
 }
 
 // Backup load balance strategy:
-// Select proxy in the order they appear in config.
+// Select proxy in the order they appear in config, starting at preferred index.
 type backupParentPool struct {
-	parent []ParentWithFail
+	parent    []ParentWithFail
+	preferred atomic.Int32
+}
+
+type ParentStatus struct {
+	Index     int    `json:"index"`
+	Server    string `json:"server"`
+	FailCount int32  `json:"failCount"`
+	Preferred bool   `json:"preferred"`
 }
 
 func (pp *backupParentPool) empty() bool {
@@ -78,7 +86,34 @@ func (pp *backupParentPool) add(parent ParentProxy) {
 }
 
 func (pp *backupParentPool) connect(url *URL) (srvconn net.Conn, err error) {
-	return connectInOrder(url, pp.parent, 0)
+	start := int(pp.preferred.Load())
+	if start < 0 || start >= len(pp.parent) {
+		start = 0
+	}
+	return connectInOrder(url, pp.parent, start)
+}
+
+func (pp *backupParentPool) statuses() []ParentStatus {
+	pref := int(pp.preferred.Load())
+	res := make([]ParentStatus, len(pp.parent))
+	for i := range pp.parent {
+		res[i] = ParentStatus{
+			Index:     i,
+			Server:    pp.parent[i].getServer(),
+			FailCount: pp.parent[i].fail.Load(),
+			Preferred: i == pref,
+		}
+	}
+	return res
+}
+
+func (pp *backupParentPool) setPreferred(idx int) error {
+	if idx < 0 || idx >= len(pp.parent) {
+		return fmt.Errorf("parent proxy index %d out of range [0, %d)", idx, len(pp.parent))
+	}
+	pp.parent[idx].fail.Store(0)
+	pp.preferred.Store(int32(idx))
+	return nil
 }
 
 func (pp *backupParentPool) resetFailures() {

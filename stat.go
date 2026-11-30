@@ -28,6 +28,10 @@ func decCliCnt() int32 {
 	return atomic.AddInt32(&status.cliCnt, -1)
 }
 
+func getCliCnt() int32 {
+	return atomic.LoadInt32(&status.cliCnt)
+}
+
 func addSrvConnCnt(srv string, delta int) int {
 	status.srvConnCntMutex.Lock()
 	defer status.srvConnCntMutex.Unlock()

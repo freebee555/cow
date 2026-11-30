@@ -105,3 +105,14 @@ listen = http://127.0.0.1:7777
 #statFile = <dir to rc file>/stat
 #blockedFile = <dir to rc file>/blocked
 #directFile = <dir to rc file>/direct
+
+#############################
+# Web 状态与 1 秒纠偏面板（内置单二进制，无需 Docker）
+#############################
+
+# 启用内置 Web 管理面板监听地址（留空则不开启）
+# 若运行在远程路由器 / 服务器上供其他设备访问，可监听 0.0.0.0:7778
+#webAddr = 127.0.0.1:7778
+
+# Web 面板 Basic 认证用户名与密码（对非本机暴露时强烈建议开启）
+#webAuth = admin:yourpassword

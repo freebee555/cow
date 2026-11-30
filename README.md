@@ -13,6 +13,7 @@ COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网�
 - **PAC 自动生成** — 直连成功的域名自动加入 PAC，浏览器可绕过 COW 直连加速
 - **内置域名列表** — 内置国内常见直连网站（社交、视频、银行、购物等）
 - **客户端认证** — 支持 IPv4/IPv6 CIDR 白名单与用户名/密码认证（HTTP 与 SOCKS5 均支持）
+- **内置 Web 状态/纠偏面板** — 单二进制内置网页面板（无需 Docker/前端依赖），可在远程主机/路由器部署，实时查看分流决策与耗时，1 秒强制直连/代理/解除误判并持久化热生效
 
 ## 与上游 COW 的区别
 
@@ -97,6 +98,25 @@ cow -rc /path/to/rc  指定配置文件路径
 | `logFile` | 日志文件路径 | `logFile = /var/log/cow.log` |
 | `detectSSLErr` | 检测 SSL 错误 | `detectSSLErr = true` |
 | `estimateTarget` | 超时估算目标 | `estimateTarget = connect.rom.miui.com/generate_204` |
+| `webAddr` | 内置 Web 面板监听地址 | `webAddr = 0.0.0.0:7778` |
+| `webAuth` | Web 面板 Basic 认证 | `webAuth = admin:secret` |
+
+### 远程部署（无需 Docker）
+
+Web 面板直接编译进单个 `cow` 可执行文件，无需任何额外前端文件、数据库或 Docker 容器：
+
+1. **单文件直接启动**（适用于任意 Linux 服务器、NAS、软路由、macOS、Windows）：
+   ```bash
+   # 在远程机器上启动代理 (7777) 与 Web 面板 (7778)
+   ./cow -rc ~/.cow/rc -web 0.0.0.0:7778 -webAuth admin:yourpassword
+   ```
+   浏览器打开 `http://<远程主机IP>:7778` 即可实时查看请求决策并一键纠偏。
+
+2. **Linux systemd 一键安装部署**（使用仓库自带 [install-service.sh](script/install-service.sh) 与 [cow.service](doc/systemd/cow.service)）：
+   ```bash
+   sudo ./script/install-service.sh --binary ./cow-0.11.0-linux-amd64 --proxy socks5://127.0.0.1:1080
+   ```
+   脚本会自动安装到 `/usr/local/bin/cow`，初始化 `/etc/cow/rc`（随机生成 `webAuth` 密码）并注册开机自启 systemd 服务；后续修改规则可执行 `sudo systemctl reload cow`（`SIGHUP` 不中断现有连接）。
 
 ## 手动指定被墙和直连网站
 

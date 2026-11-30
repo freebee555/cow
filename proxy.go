@@ -138,9 +138,10 @@ func newClientConn(cli net.Conn, proxy Proxy) *clientConn {
 		bufRd: getBufioReader(cli),
 		proxy: proxy,
 	}
+	cnt := incCliCnt()
 	if debug {
 		debug.Printf("cli(%s) connected, total %d clients\n",
-			cli.RemoteAddr(), incCliCnt())
+			cli.RemoteAddr(), cnt)
 	}
 	return c
 }
@@ -155,9 +156,10 @@ func (c *clientConn) releaseBuf() {
 
 func (c *clientConn) Close() {
 	c.releaseBuf()
+	cnt := decCliCnt()
 	if debug {
 		debug.Printf("cli(%s) closed, total %d clients\n",
-			c.RemoteAddr(), decCliCnt())
+			c.RemoteAddr(), cnt)
 	}
 	c.Conn.Close()
 }
@@ -607,7 +609,11 @@ func (c *clientConn) getServerConn(r *Request) (*serverConn, error) {
 // Connect to requested server according to whether it's visit count.
 // If direct connection fails, try parent proxies.
 func (c *clientConn) connect(r *Request, siteInfo *VisitCnt) (srvconn net.Conn, err error) {
-	if srvconn, err = routeConnect(r.URL, siteInfo); err == nil {
+	proto := "HTTP"
+	if r.isConnect {
+		proto = "CONNECT"
+	}
+	if srvconn, err = routeConnectWithMeta(r.URL, siteInfo, proto, remoteHost(c.RemoteAddr())); err == nil {
 		return
 	}
 	sendErrorPage(c, "504 Connection failed", err.Error(), genRouteErrMsg(r, siteInfo))

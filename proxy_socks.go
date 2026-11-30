@@ -65,14 +65,16 @@ func (sp *socksProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 // enforces auth & allowed ports, routes the target through COW's decision engine,
 // and relays data bidirectionally with post-connect GFW detection and retry.
 func handleSocksConnection(clientConn net.Conn) {
+	total := incCliCnt()
 	if debug {
 		debug.Printf("socks5(%s) client connected, total %d clients\n",
-			clientConn.RemoteAddr(), incCliCnt())
+			clientConn.RemoteAddr(), total)
 	}
 	defer func() {
+		rem := decCliCnt()
 		if debug {
 			debug.Printf("socks5(%s) closed, total %d clients\n",
-				clientConn.RemoteAddr(), decCliCnt())
+				clientConn.RemoteAddr(), rem)
 		}
 		clientConn.Close()
 	}()
@@ -117,7 +119,7 @@ func handleSocksConnection(clientConn net.Conn) {
 
 	siteInfo := siteStat.GetVisitCnt(&url)
 
-	srvconn, err := routeConnect(&url, siteInfo)
+	srvconn, err := routeConnectWithMeta(&url, siteInfo, "SOCKS5", remoteHost(clientConn.RemoteAddr()))
 	if err != nil {
 		sendSocksReply(clientConn, socksErrToReply(err))
 		return
@@ -304,7 +306,7 @@ func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *
 		sv.Close()
 
 		if !partial && !parentProxy.empty() {
-			if newSrvConn, err := routeConnect(url, siteInfo); err == nil {
+			if newSrvConn, err := routeConnectWithMeta(url, siteInfo, "SOCKS5-RETRY", remoteHost(clientConn.RemoteAddr())); err == nil {
 				newSV := newServerConn(newSrvConn, url.HostPort, siteInfo)
 				if debug {
 					debug.Printf("socks5 retry %s via %s %d concurrent connections\n",

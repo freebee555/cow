@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"html/template"
 	"net"
 	"time"
@@ -70,7 +71,7 @@ type raceResult struct {
 
 // raceConnect dials direct first, and if direct hasn't succeeded within
 // RaceDelay, launches a parallel parent proxy dial and returns the winner.
-func raceConnect(url *URL, siteInfo *VisitCnt) (net.Conn, error) {
+func raceConnect(url *URL, siteInfo *VisitCnt) (net.Conn, string, error) {
 	delay := config.RaceDelay
 	if siteInfo.OnceBlocked() && delay > 250*time.Millisecond {
 		delay /= 2
@@ -88,13 +89,13 @@ func raceConnect(url *URL, siteInfo *VisitCnt) (net.Conn, error) {
 	select {
 	case res := <-directCh:
 		if res.err == nil {
-			return res.conn, nil
+			return res.conn, "race-direct", nil
 		}
 		if pconn, perr := parentProxy.connect(url); perr == nil {
 			siteStat.TempBlocked(url)
-			return pconn, nil
+			return pconn, "direct-fallback", nil
 		}
-		return nil, res.err
+		return nil, "race-failed", res.err
 	case <-timer.C:
 	}
 
@@ -112,14 +113,14 @@ func raceConnect(url *URL, siteInfo *VisitCnt) (net.Conn, error) {
 					pres.conn.Close()
 				}
 			}()
-			return res.conn, nil
+			return res.conn, "race-direct", nil
 		}
 		pres := <-parentCh
 		if pres.err == nil {
 			siteStat.TempBlocked(url)
-			return pres.conn, nil
+			return pres.conn, "direct-fallback", nil
 		}
-		return nil, res.err
+		return nil, "race-failed", res.err
 	case pres := <-parentCh:
 		if pres.err == nil {
 			go func() {
@@ -129,47 +130,134 @@ func raceConnect(url *URL, siteInfo *VisitCnt) (net.Conn, error) {
 					siteStat.TempBlocked(url)
 				}
 			}()
-			return pres.conn, nil
+			return pres.conn, "race-proxy", nil
 		}
 		dres := <-directCh
 		if dres.err == nil {
-			return dres.conn, nil
+			return dres.conn, "race-direct", nil
 		}
-		return nil, dres.err
+		return nil, "race-failed", dres.err
 	}
 }
 
+func connUpstreamLabel(c net.Conn) string {
+	if c == nil {
+		return ""
+	}
+	if _, ok := c.(directConn); ok {
+		return "direct"
+	}
+	if sc, ok := c.(socksConn); ok && sc.parent != nil {
+		return sc.parent.server
+	}
+	return fmt.Sprint(c)
+}
+
+func blockedReason(siteInfo *VisitCnt) string {
+	if siteInfo.AlwaysBlocked() {
+		return "always-blocked"
+	}
+	if siteInfo.AsTempBlocked() {
+		return "temp-blocked"
+	}
+	return "learned-blocked"
+}
+
 func routeConnect(url *URL, siteInfo *VisitCnt) (srvconn net.Conn, err error) {
+	return routeConnectWithMeta(url, siteInfo, "", "")
+}
+
+func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP string) (srvconn net.Conn, err error) {
+	start := time.Now()
+	var action, reason string
+
+	defer func() {
+		if protocol == "" {
+			return
+		}
+		ev := RouteEvent{
+			Protocol:   protocol,
+			Host:       url.Host,
+			HostPort:   url.HostPort,
+			Domain:     url.Domain,
+			Client:     clientIP,
+			Action:     action,
+			Reason:     reason,
+			DurationMs: time.Since(start).Milliseconds(),
+		}
+		if err != nil {
+			ev.Action = "failed"
+			ev.Error = err.Error()
+		} else {
+			ev.Upstream = connUpstreamLabel(srvconn)
+		}
+		routeEvents.Record(ev)
+	}()
+
 	if config.AlwaysProxy {
+		action, reason = "proxy", "always-proxy"
+		if protocol == "SOCKS5-RETRY" {
+			action = "retry-proxy"
+		}
 		return parentProxy.connect(url)
 	}
 
 	if siteInfo.AsBlocked() && !parentProxy.empty() {
+		reason = blockedReason(siteInfo)
+		if protocol == "SOCKS5-RETRY" {
+			action = "retry-proxy"
+		} else {
+			action = "proxy"
+		}
 		if srvconn, err = parentProxy.connect(url); err == nil {
 			return
 		}
 		if siteInfo.AlwaysBlocked() || siteInfo.AsTempBlocked() {
 			return nil, err
 		}
+		action, reason = "direct", "blocked-fallback-direct"
 		return directDialer(url, siteInfo)
 	}
 
 	if parentProxy.empty() || siteInfo.AlwaysDirect() {
+		action = "direct"
+		if siteInfo.AlwaysDirect() {
+			reason = "always-direct"
+		} else {
+			reason = "no-parent"
+		}
 		return directDialer(url, siteInfo)
 	}
 
 	if config.RaceDelay > 0 && !siteInfo.IsConfirmedDirect() {
-		return raceConnect(url, siteInfo)
+		srvconn, reason, err = raceConnect(url, siteInfo)
+		switch reason {
+		case "race-direct":
+			action = "race-direct"
+		case "race-proxy", "direct-fallback":
+			action = "race-proxy"
+		default:
+			action = "failed"
+		}
+		return srvconn, err
 	}
 
 	if srvconn, err = directDialer(url, siteInfo); err == nil {
+		action = "direct"
+		if siteInfo.IsConfirmedDirect() {
+			reason = "confirmed-direct"
+		} else {
+			reason = "direct"
+		}
 		return
 	}
 
 	if srvconn, socksErr := parentProxy.connect(url); socksErr == nil {
 		siteStat.TempBlocked(url)
+		action, reason = "proxy", "direct-fallback"
 		return srvconn, nil
 	}
+	action, reason = "failed", "direct-and-proxy-failed"
 	return nil, err
 }
 

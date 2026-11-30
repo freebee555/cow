@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -578,7 +580,7 @@ func loadSiteList(fpath string) (lst []string, err error) {
 	lst = make([]string, 0)
 	for scanner.Scan() {
 		site := strings.TrimSpace(scanner.Text())
-		if site == "" {
+		if site == "" || strings.HasPrefix(site, "#") {
 			continue
 		}
 		lst = append(lst, site)
@@ -587,4 +589,268 @@ func loadSiteList(fpath string) (lst []string, err error) {
 		errl.Printf("Error reading domain list %s: %v\n", fpath, scanner.Err())
 	}
 	return lst, scanner.Err()
+}
+
+var ruleFileMu sync.Mutex
+
+type TempBlockedEntry struct {
+	Host         string `json:"host"`
+	Domain       string `json:"domain"`
+	RemainingSec int    `json:"remainingSec"`
+}
+
+type StatsSummary struct {
+	TotalHosts     int `json:"totalHosts"`
+	UserDirect     int `json:"userDirect"`
+	UserBlocked    int `json:"userBlocked"`
+	LearnedDirect  int `json:"learnedDirect"`
+	LearnedBlocked int `json:"learnedBlocked"`
+	TempBlocked    int `json:"tempBlocked"`
+}
+
+func (ss *SiteStat) GetTempBlockedList() []TempBlockedEntry {
+	now := time.Now()
+	var res []TempBlockedEntry
+
+	ss.vcLock.RLock()
+	for host, vc := range ss.Vcnt {
+		vc.mu.RLock()
+		blockedOn := vc.blockedOn
+		vc.mu.RUnlock()
+		if blockedOn.IsZero() {
+			continue
+		}
+		rem := tmpBlockedTimeout - now.Sub(blockedOn)
+		if rem > 0 {
+			res = append(res, TempBlockedEntry{
+				Host:         host,
+				Domain:       host2Domain(host),
+				RemainingSec: int(rem.Seconds()) + 1,
+			})
+		}
+	}
+	ss.vcLock.RUnlock()
+
+	sort.Slice(res, func(i, j int) bool {
+		return res[i].Host < res[j].Host
+	})
+	return res
+}
+
+func (ss *SiteStat) ClearTempBlocked(host string) {
+	ss.vcLock.RLock()
+	if host != "" {
+		if vc, ok := ss.Vcnt[host]; ok {
+			vc.mu.Lock()
+			vc.blockedOn = zeroTime
+			vc.mu.Unlock()
+		}
+	} else {
+		for _, vc := range ss.Vcnt {
+			vc.mu.Lock()
+			vc.blockedOn = zeroTime
+			vc.mu.Unlock()
+		}
+	}
+	ss.vcLock.RUnlock()
+
+	ss.vcLock.RLock()
+	ss.hbhLock.Lock()
+	ss.hasBlockedHost = make(map[string]bool)
+	for h, vc := range ss.Vcnt {
+		if vc.OnceBlocked() {
+			ss.hasBlockedHost[host2Domain(h)] = true
+		}
+	}
+	ss.hbhLock.Unlock()
+	ss.vcLock.RUnlock()
+}
+
+func (ss *SiteStat) GetStatsSummary() StatsSummary {
+	var s StatsSummary
+	ss.vcLock.RLock()
+	s.TotalHosts = len(ss.Vcnt)
+	for _, vc := range ss.Vcnt {
+		vc.mu.RLock()
+		switch {
+		case vc.Direct == userCnt:
+			s.UserDirect++
+		case vc.Blocked == userCnt:
+			s.UserBlocked++
+		case vc.Direct > vc.Blocked:
+			s.LearnedDirect++
+		case vc.Blocked > 0:
+			s.LearnedBlocked++
+		}
+		if !vc.blockedOn.IsZero() && time.Since(vc.blockedOn) < tmpBlockedTimeout {
+			s.TempBlocked++
+		}
+		vc.mu.RUnlock()
+	}
+	ss.vcLock.RUnlock()
+	return s
+}
+
+func normalizeRuleSite(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("empty domain or host")
+	}
+	if idx := strings.Index(s, "://"); idx != -1 {
+		s = s[idx+3:]
+	}
+	if idx := strings.IndexAny(s, "/?#"); idx != -1 {
+		s = s[:idx]
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	s = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+	if s == "" || strings.ContainsAny(s, " \t\r\n") || strings.HasPrefix(s, "#") {
+		return "", fmt.Errorf("invalid domain or host %q", raw)
+	}
+	return s, nil
+}
+
+func readFileLines(fpath string) ([]string, bool, error) {
+	if fpath == "" {
+		return nil, false, nil
+	}
+	data, err := os.ReadFile(fpath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	raw := strings.ReplaceAll(string(data), "\r\n", "\n")
+	raw = strings.TrimSuffix(raw, "\n")
+	if raw == "" {
+		return nil, true, nil
+	}
+	return strings.Split(raw, "\n"), true, nil
+}
+
+func writeLinesAtomic(fpath string, lines []string) error {
+	if fpath == "" {
+		return nil
+	}
+	dir := filepath.Dir(fpath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		b.WriteString(line)
+		b.WriteString(newLine)
+	}
+	f, err := os.CreateTemp(dir, ".cowrule-*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	if _, err := f.WriteString(b.String()); err != nil {
+		f.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	os.Remove(fpath + ".bak")
+	_ = os.Rename(fpath, fpath+".bak")
+	if err := os.Rename(tmpName, fpath); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func updateRuleFile(fpath, site string, add bool) error {
+	if fpath == "" {
+		return nil
+	}
+	lines, existed, err := readFileLines(fpath)
+	if err != nil {
+		return err
+	}
+	filtered := make([]string, 0, len(lines)+1)
+	changed := false
+	for _, line := range lines {
+		if strings.EqualFold(strings.TrimSpace(line), site) {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, line)
+	}
+	if add {
+		filtered = append(filtered, site)
+		changed = true
+	}
+	if !changed && !existed {
+		return nil
+	}
+	return writeLinesAtomic(fpath, filtered)
+}
+
+// SetSiteRule persists a domain override ("direct", "blocked", or "reset")
+// to direct/blocked files and reloads in-memory routing + PAC immediately.
+func SetSiteRule(rawSite, action string) (string, error) {
+	site, err := normalizeRuleSite(rawSite)
+	if err != nil {
+		return "", err
+	}
+	switch action {
+	case "direct", "blocked", "reset":
+	default:
+		return "", fmt.Errorf("invalid rule action %q", action)
+	}
+
+	ruleFileMu.Lock()
+	defer ruleFileMu.Unlock()
+
+	if err := updateRuleFile(config.DirectFile, site, action == "direct"); err != nil {
+		return "", err
+	}
+	if err := updateRuleFile(config.BlockedFile, site, action == "blocked"); err != nil {
+		return "", err
+	}
+
+	if action == "reset" {
+		siteStat.vcLock.Lock()
+		delete(siteStat.Vcnt, site)
+		siteStat.vcLock.Unlock()
+	}
+
+	reloadRules()
+	return site, nil
+}
+
+func getUserRuleLists() (directList, blockedList []string) {
+	ruleFileMu.Lock()
+	defer ruleFileMu.Unlock()
+
+	if lst, err := loadSiteList(config.DirectFile); err == nil {
+		for _, item := range lst {
+			if !strings.HasPrefix(item, "#") {
+				directList = append(directList, item)
+			}
+		}
+	}
+	if lst, err := loadSiteList(config.BlockedFile); err == nil {
+		for _, item := range lst {
+			if !strings.HasPrefix(item, "#") {
+				blockedList = append(blockedList, item)
+			}
+		}
+	}
+	if directList == nil {
+		directList = []string{}
+	}
+	if blockedList == nil {
+		blockedList = []string{}
+	}
+	return directList, blockedList
 }
