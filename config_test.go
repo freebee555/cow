@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 )
 
 func TestParseListen(t *testing.T) {
@@ -174,5 +175,37 @@ func TestParseWebConfig(t *testing.T) {
 	}
 	if config.WebAuth != "admin:s3cret:extra" {
 		t.Errorf("WebAuth = %q, want admin:s3cret:extra", config.WebAuth)
+	}
+}
+
+func TestParseRuleSetConfig(t *testing.T) {
+	origConfig := config
+	defer func() { config = origConfig }()
+
+	initConfig("/tmp/cow/rc")
+	var p configParser
+	p.ParseRuleSet("block https://raw.githubusercontent.com/example/ads.srs?v=1")
+	p.ParseRuleSet("direct cn.json")
+	p.ParseRuleSet("proxy https://mirror.example.com/rules/ads.json srs")
+	p.ParseRuleUpdateInterval("12h")
+	p.ParseRuleCacheDir("/tmp/cow/custom-rules")
+
+	if len(config.RuleSets) != 3 {
+		t.Fatalf("expected 3 ruleSets, got %d", len(config.RuleSets))
+	}
+	if config.RuleSets[0].Name != "ads" || config.RuleSets[0].Action != RuleActionBlock || !config.RuleSets[0].Remote || config.RuleSets[0].Format != "srs" {
+		t.Fatalf("ruleSet[0] unexpected: %+v", config.RuleSets[0])
+	}
+	if config.RuleSets[1].Name != "cn" || config.RuleSets[1].Action != RuleActionDirect || config.RuleSets[1].Remote || config.RuleSets[1].Format != "json" || config.RuleSets[1].Source != "/tmp/cow/cn.json" {
+		t.Fatalf("ruleSet[1] unexpected: %+v", config.RuleSets[1])
+	}
+	if config.RuleSets[2].Name != "ads-2" || config.RuleSets[2].Action != RuleActionProxy || config.RuleSets[2].Format != "srs" {
+		t.Fatalf("ruleSet[2] unexpected: %+v", config.RuleSets[2])
+	}
+	if config.RuleUpdateInterval != 12*time.Hour {
+		t.Fatalf("RuleUpdateInterval = %v, want 12h", config.RuleUpdateInterval)
+	}
+	if config.RuleCacheDir != "/tmp/cow/custom-rules" {
+		t.Fatalf("RuleCacheDir = %q", config.RuleCacheDir)
 	}
 }

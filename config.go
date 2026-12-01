@@ -1,21 +1,22 @@
 package main
 
 import (
+	"bufio"
 	"flag"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"time"
-
-	"bufio"
 )
 
 const (
-	version               = "0.11.0"
+	version               = "1.0"
 	defaultListenAddr     = "127.0.0.1:7777"
 	defaultEstimateTarget = "connect.rom.miui.com/generate_204"
 	defaultRaceDelay      = 500 * time.Millisecond
@@ -106,6 +107,22 @@ func isUDPPortAllowed(port uint16) bool {
 	return config.UDPAllowedPort.Allows(port)
 }
 
+type RuleAction string
+
+const (
+	RuleActionDirect RuleAction = "direct"
+	RuleActionProxy  RuleAction = "proxy"
+	RuleActionBlock  RuleAction = "block"
+)
+
+type RuleSetConfig struct {
+	Name   string
+	Action RuleAction
+	Format string // "json", "srs", or "" (auto-detect)
+	Source string
+	Remote bool
+}
+
 type Config struct {
 	RcFile      string // config file
 	LogFile     string // path for log file
@@ -113,6 +130,10 @@ type Config struct {
 
 	TunnelAllowedPort map[string]bool // allowed ports to create TCP tunnel
 	UDPAllowedPort    portAllowPolicy // allowed ports for SOCKS5 UDP relay (unrestricted unless configured)
+
+	RuleSets           []RuleSetConfig
+	RuleUpdateInterval time.Duration
+	RuleCacheDir       string
 
 	// authenticate client
 	UserPasswd     string
@@ -171,6 +192,10 @@ func initConfig(rcFile string) {
 		config.TunnelAllowedPort[port] = true
 	}
 	config.UDPAllowedPort = portAllowPolicy{}
+
+	config.RuleSets = nil
+	config.RuleUpdateInterval = 24 * time.Hour
+	config.RuleCacheDir = filepath.Join(config.dir, "rules")
 
 	config.EstimateTarget = defaultEstimateTarget
 }
@@ -561,6 +586,127 @@ func (p configParser) ParseDetectSSLErr(val string) {
 
 func (p configParser) ParseEstimateTarget(val string) {
 	config.EstimateTarget = val
+}
+
+func parseRuleAction(s string) (RuleAction, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case string(RuleActionDirect):
+		return RuleActionDirect, true
+	case string(RuleActionProxy):
+		return RuleActionProxy, true
+	case string(RuleActionBlock):
+		return RuleActionBlock, true
+	default:
+		return "", false
+	}
+}
+
+func inferRuleSetFormat(src, explicit string) (string, error) {
+	if explicit != "" {
+		f := strings.ToLower(strings.TrimSpace(explicit))
+		if f != "json" && f != "srs" {
+			return "", fmt.Errorf("unsupported ruleSet format %q (expected json or srs)", explicit)
+		}
+		return f, nil
+	}
+	clean := src
+	if u, err := url.Parse(src); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		clean = u.Path
+	}
+	lower := strings.ToLower(clean)
+	switch {
+	case strings.HasSuffix(lower, ".srs"):
+		return "srs", nil
+	case strings.HasSuffix(lower, ".json"):
+		return "json", nil
+	default:
+		return "", nil
+	}
+}
+
+func deriveRuleSetName(src string, existing []RuleSetConfig) string {
+	base := ""
+	if u, err := url.Parse(src); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		base = path.Base(u.Path)
+		if base == "" || base == "." || base == "/" {
+			base = u.Host
+		}
+	} else {
+		base = filepath.Base(src)
+	}
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, ".srs") {
+		base = base[:len(base)-4]
+	} else if strings.HasSuffix(lower, ".json") {
+		base = base[:len(base)-5]
+	}
+	if base == "" || base == "." || base == "/" {
+		base = fmt.Sprintf("rule-%d", len(existing)+1)
+	}
+
+	name := base
+	for suffix := 2; ; suffix++ {
+		conflict := false
+		for _, rs := range existing {
+			if rs.Name == name {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			return name
+		}
+		name = fmt.Sprintf("%s-%d", base, suffix)
+	}
+}
+
+func (p configParser) ParseRuleSet(val string) {
+	fields := strings.Fields(val)
+	if len(fields) < 2 || len(fields) > 3 {
+		Fatalf("ruleSet syntax wrong %q, expected: <direct|proxy|block> <url-or-path> [json|srs]\n", val)
+	}
+	action, ok := parseRuleAction(fields[0])
+	if !ok {
+		Fatalf("ruleSet action %q invalid, expected direct, proxy, or block\n", fields[0])
+	}
+	src := fields[1]
+	lowerSrc := strings.ToLower(src)
+	remote := strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://")
+	if remote {
+		u, err := url.Parse(src)
+		if err != nil || u.Host == "" {
+			Fatalf("ruleSet URL invalid %q\n", src)
+		}
+	} else {
+		src = expandTilde(src)
+		if !filepath.IsAbs(src) && config.dir != "" {
+			src = filepath.Join(config.dir, src)
+		}
+	}
+	explicitFmt := ""
+	if len(fields) == 3 {
+		explicitFmt = fields[2]
+	}
+	format, err := inferRuleSetFormat(src, explicitFmt)
+	if err != nil {
+		Fatalf("ruleSet %s\n", err)
+	}
+	name := deriveRuleSetName(src, config.RuleSets)
+	config.RuleSets = append(config.RuleSets, RuleSetConfig{
+		Name:   name,
+		Action: action,
+		Format: format,
+		Source: src,
+		Remote: remote,
+	})
+}
+
+func (p configParser) ParseRuleUpdateInterval(val string) {
+	config.RuleUpdateInterval = parseDuration(val, "ruleUpdateInterval")
+}
+
+func (p configParser) ParseRuleCacheDir(val string) {
+	config.RuleCacheDir = expandTilde(val)
 }
 
 func (p configParser) ParseWebAddr(val string) {

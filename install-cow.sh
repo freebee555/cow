@@ -1,6 +1,6 @@
 #!/bin/bash
 
-version=0.11.0
+version=1.0
 
 arch=$(uname -m)
 case $arch in

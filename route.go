@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"html/template"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -169,33 +171,64 @@ const (
 	routeDirect routeMode = iota
 	routeProxyOnly
 	routeProxyWithDirectFallback
+	routeBlock
 )
+
+var errBlockedByRule = errors.New("blocked by custom ruleset")
 
 type routeDecision struct {
 	mode   routeMode
 	reason string
 }
 
-// decideInitialRoute computes the shared initial routing policy used by both
-// TCP/HTTP tunnels and SOCKS5 UDP associations so flags like alwaysProxy,
-// alwaysBlocked, tempBlocked, and alwaysDirect behave consistently.
-func decideInitialRoute(siteInfo *VisitCnt, hasParent bool) routeDecision {
+// decideInitialRouteForURL computes the shared Option B routing policy for both
+// TCP/HTTP tunnels and SOCKS5 UDP associations:
+// explicit direct/blocked overrides > custom ruleSets > alwaysProxy > implicit local/direct > learned stats.
+func decideInitialRouteForURL(url *URL, siteInfo *VisitCnt, hasParent bool, network string) routeDecision {
+	if siteInfo != nil && siteInfo != alwaysDirectVisitCnt {
+		if siteInfo.AlwaysDirect() {
+			return routeDecision{mode: routeDirect, reason: "always-direct"}
+		}
+		if siteInfo.AlwaysBlocked() && hasParent {
+			return routeDecision{mode: routeProxyOnly, reason: "always-blocked"}
+		}
+	}
+
+	if url != nil {
+		port := parsePortOrZero(url.Port)
+		if act, name, matched := ruleManager.Match(url.Host, port, network); matched {
+			reason := "ruleset:" + name
+			switch act {
+			case RuleActionBlock:
+				return routeDecision{mode: routeBlock, reason: reason}
+			case RuleActionDirect:
+				return routeDecision{mode: routeDirect, reason: reason}
+			case RuleActionProxy:
+				return routeDecision{mode: routeProxyOnly, reason: reason}
+			}
+		}
+	}
+
 	if config.AlwaysProxy {
 		return routeDecision{mode: routeProxyOnly, reason: "always-proxy"}
 	}
-	if siteInfo != nil && siteInfo.AsBlocked() && hasParent {
-		if siteInfo.AlwaysBlocked() || siteInfo.AsTempBlocked() {
-			return routeDecision{mode: routeProxyOnly, reason: blockedReason(siteInfo)}
-		}
-		return routeDecision{mode: routeProxyWithDirectFallback, reason: blockedReason(siteInfo)}
-	}
 	if siteInfo != nil && siteInfo.AlwaysDirect() {
 		return routeDecision{mode: routeDirect, reason: "always-direct"}
+	}
+	if siteInfo != nil && siteInfo.AsBlocked() && hasParent {
+		if siteInfo.AsTempBlocked() {
+			return routeDecision{mode: routeProxyOnly, reason: "temp-blocked"}
+		}
+		return routeDecision{mode: routeProxyWithDirectFallback, reason: "learned-blocked"}
 	}
 	if !hasParent {
 		return routeDecision{mode: routeDirect, reason: "no-parent"}
 	}
 	return routeDecision{mode: routeDirect, reason: "direct"}
+}
+
+func decideInitialRoute(siteInfo *VisitCnt, hasParent bool) routeDecision {
+	return decideInitialRouteForURL(nil, siteInfo, hasParent, "")
 }
 
 func routeConnect(url *URL, siteInfo *VisitCnt) (srvconn net.Conn, err error) {
@@ -221,8 +254,12 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 			DurationMs: time.Since(start).Milliseconds(),
 		}
 		if err != nil {
-			ev.Action = "failed"
-			ev.Error = err.Error()
+			if errors.Is(err, errBlockedByRule) {
+				ev.Action = "blocked"
+			} else {
+				ev.Action = "failed"
+				ev.Error = err.Error()
+			}
 		} else {
 			ev.Upstream = connUpstreamLabel(srvconn)
 		}
@@ -230,8 +267,11 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 	}()
 
 	hasParent := !parentProxy.empty()
-	decision := decideInitialRoute(siteInfo, hasParent)
+	decision := decideInitialRouteForURL(url, siteInfo, hasParent, "tcp")
 	switch decision.mode {
+	case routeBlock:
+		action, reason = "blocked", decision.reason
+		return nil, errBlockedByRule
 	case routeProxyOnly:
 		reason = decision.reason
 		if protocol == "SOCKS5-RETRY" {
@@ -254,7 +294,7 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 		return directDialer(url, siteInfo)
 	}
 
-	if decision.reason == "always-direct" || decision.reason == "no-parent" {
+	if decision.reason == "always-direct" || decision.reason == "no-parent" || strings.HasPrefix(decision.reason, "ruleset:") {
 		action, reason = "direct", decision.reason
 		return directDialer(url, siteInfo)
 	}

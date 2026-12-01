@@ -48,6 +48,7 @@ func main() {
 	initStat()
 
 	initParentPool()
+	initRuleSets(quit)
 
 	/*
 		if *cpuprofile != "" {

@@ -28,6 +28,7 @@ func statFileStamp(path string) fileStamp {
 
 func reloadRules() {
 	siteStat.ReloadUserLists()
+	ruleManager.ReloadLocal()
 	updateDirectList()
 	info.Println("reloaded direct/blocked domain rules")
 }

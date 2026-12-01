@@ -2,7 +2,7 @@
 
 COW is a smart HTTP / SOCKS5 proxy server that automatically detects blocked websites and only routes them through a parent proxy.
 
-Current version: 0.11.0 (modernized)
+Current version: 1.0 (modernized)
 
 ## Features
 
@@ -89,6 +89,9 @@ cow -rc <path>  specify config file path
 | `proxy` | SOCKS5 parent proxy | `proxy = socks5://127.0.0.1:1080` or `proxy = socks5://user:pass@host:port` |
 | `socksParent` | Same as above (legacy) | `socksParent = 127.0.0.1:1080` |
 | `alwaysProxy` | Always use parent proxy | `alwaysProxy = true` |
+| `ruleSet` | Custom routing ruleset (`direct`/`proxy`/`block`, local or remote JSON/SRS) | `ruleSet = block https://example.com/ads.srs` |
+| `ruleUpdateInterval` | Remote ruleset background update interval (`0` disables) | `ruleUpdateInterval = 24h` |
+| `ruleCacheDir` | Local cache directory for remote rulesets | `ruleCacheDir = ~/.cow/rules` |
 | `userPasswd` | Client auth (HTTP & SOCKS5) | `userPasswd = user:pass` |
 | `allowedClient` | Allowed client IP/CIDR list | `allowedClient = 127.0.0.1, 192.168.1.0/24, ::1` |
 | `tunnelAllowedPort` | Allowed TCP tunnel target ports (HTTP CONNECT / SOCKS5 CONNECT) | `tunnelAllowedPort = 80, 443` |
@@ -114,7 +117,7 @@ The Web UI is embedded into the single `cow` binary with zero external dependenc
 
 2. **One-command Linux systemd install** (using [install-service.sh](script/install-service.sh) and [cow.service](doc/systemd/cow.service)):
    ```bash
-   sudo ./script/install-service.sh --binary ./cow-0.11.0-linux-amd64 --proxy socks5://127.0.0.1:1080
+   sudo ./script/install-service.sh --binary ./cow-1.0-linux-amd64 --proxy socks5://127.0.0.1:1080
    ```
    This installs `/usr/local/bin/cow`, initializes `/etc/cow/rc` with a generated `webAuth` password, and enables the `cow.service` unit (`systemctl reload cow` reloads rules without dropping connections).
 

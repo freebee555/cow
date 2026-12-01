@@ -517,6 +517,9 @@ func socksErrToReply(err error) byte {
 	if err == nil {
 		return 0x00
 	}
+	if errors.Is(err, errBlockedByRule) {
+		return 0x02
+	}
 	if ne, ok := err.(net.Error); ok && ne.Timeout() {
 		return 0x03
 	}

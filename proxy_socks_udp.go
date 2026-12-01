@@ -869,7 +869,11 @@ func (s *socksUDPSession) run() {
 		siteInfo := siteStat.GetVisitCnt(&url)
 
 		hasParent := !parentProxy.empty()
-		decision := decideInitialRoute(siteInfo, hasParent)
+		decision := decideInitialRouteForURL(&url, siteInfo, hasParent, "udp")
+		if decision.mode == routeBlock {
+			s.recordRateLimitedEvent(dstHost, dstPort, "blocked", decision.reason, "")
+			continue
+		}
 		fallbackFromProxy := false
 		if decision.mode == routeProxyOnly || decision.mode == routeProxyWithDirectFallback {
 			if hasParent {
@@ -896,10 +900,11 @@ func (s *socksUDPSession) run() {
 			s.recordRateLimitedEvent(dstHost, dstPort, "failed", "direct-write-failed", err.Error())
 			continue
 		}
-		reason := "direct"
-		if siteInfo.AlwaysDirect() {
-			reason = "always-direct"
-		} else if fallbackFromProxy {
+		reason := decision.reason
+		if reason == "" {
+			reason = "direct"
+		}
+		if fallbackFromProxy {
 			reason = "blocked-fallback-direct"
 		}
 		s.recordEventOnce(&url, "direct", reason, "direct")

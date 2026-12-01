@@ -35,6 +35,7 @@ type webStatusResponse struct {
 	TempBlocked     []TempBlockedEntry `json:"tempBlocked"`
 	UserDirect      []string           `json:"userDirect"`
 	UserBlocked     []string           `json:"userBlocked"`
+	RuleSets        []RuleSetStatus    `json:"ruleSets"`
 	StatsSummary    StatsSummary       `json:"statsSummary"`
 	ConfigFiles     map[string]string  `json:"configFiles"`
 }
@@ -150,6 +151,7 @@ func buildWebStatus() webStatusResponse {
 		TempBlocked:     tempBlocked,
 		UserDirect:      userDirect,
 		UserBlocked:     userBlocked,
+		RuleSets:        ruleManager.Statuses(),
 		StatsSummary:    siteStat.GetStatsSummary(),
 		ConfigFiles: map[string]string{
 			"rcFile":      config.RcFile,
@@ -250,6 +252,17 @@ func newWebHandler() http.Handler {
 		}
 		reloadRules()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/rulesets/update", func(w http.ResponseWriter, r *http.Request) {
+		if !requirePOSTAndCSRF(w, r) {
+			return
+		}
+		statuses := ruleManager.UpdateAll(r.Context(), true)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"ruleSets": statuses,
+		})
 	})
 
 	mux.HandleFunc("/api/reset-network", func(w http.ResponseWriter, r *http.Request) {

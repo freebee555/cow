@@ -658,6 +658,10 @@ func (c *clientConn) connect(r *Request, siteInfo *VisitCnt) (srvconn net.Conn, 
 	if srvconn, err = routeConnectWithMeta(r.URL, siteInfo, proto, remoteHost(c.RemoteAddr())); err == nil {
 		return
 	}
+	if errors.Is(err, errBlockedByRule) {
+		sendErrorPage(c, statusForbidden, "Blocked by rule", genErrMsg(r, nil, "Request blocked by custom ruleset."))
+		return nil, errPageSent
+	}
 	sendErrorPage(c, "504 Connection failed", err.Error(), genRouteErrMsg(r, siteInfo))
 	return nil, errPageSent
 }

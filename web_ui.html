@@ -124,6 +124,7 @@
   .act-race-direct { background: var(--teal-bg); color: var(--teal); }
   .act-race-proxy { background: var(--indigo-bg); color: var(--indigo); }
   .act-retry-proxy { background: var(--amber-bg); color: var(--amber); }
+  .act-blocked { background: #fae8ff; color: #a21caf; }
   .act-failed { background: var(--red-bg); color: var(--red); }
   .rules-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
   .rule-row {
@@ -197,6 +198,7 @@
     <button class="tab-btn active" data-tab="events">最近请求 <span id="evCount">(0)</span></button>
     <button class="tab-btn" data-tab="temp">临时封锁 <span id="tempCount">(0)</span></button>
     <button class="tab-btn" data-tab="rules">手动规则 <span id="rulesCount">(0)</span></button>
+    <button class="tab-btn" data-tab="rulesets">规则集 <span id="ruleSetsCount">(0)</span></button>
   </div>
 
   <div class="panel" id="tab-events">
@@ -210,6 +212,7 @@
           <option value="race-direct">竞速直连 (race-direct)</option>
           <option value="race-proxy">竞速代理 (race-proxy)</option>
           <option value="retry-proxy">重试代理 (retry-proxy)</option>
+          <option value="blocked">已拦截 (blocked)</option>
           <option value="failed">失败 (failed)</option>
         </select>
         <label class="chk"><input type="checkbox" id="useDomainScope"> 纠偏时作用于主域名</label>
@@ -267,6 +270,29 @@
       </div>
     </div>
   </div>
+
+  <div class="panel" id="tab-rulesets" style="display:none">
+    <div class="toolbar">
+      <span class="muted">按 rc 配置文件顺序匹配（优先级：手动名单 &gt; 规则集 &gt; alwaysProxy &gt; 自动学习）。支持本地或在线 JSON / SRS 规则文件。</span>
+      <button id="updateRuleSetsBtn" class="btn-primary btn-sm">立即更新在线规则</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>名称</th>
+            <th>动作</th>
+            <th>格式</th>
+            <th>来源</th>
+            <th>规则数</th>
+            <th>上次更新</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody id="ruleSetsBody"></tbody>
+      </table>
+    </div>
+  </div>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -320,6 +346,7 @@
       'race-direct': '竞速直连',
       'race-proxy': '竞速代理',
       'retry-proxy': '重试代理',
+      'blocked': '已拦截',
       'failed': '失败'
     };
     return m[act] || act;
@@ -448,6 +475,53 @@
 
     renderRuleList($('directRulesBox'), ud, 'direct');
     renderRuleList($('blockedRulesBox'), ub, 'blocked');
+
+    const rsets = st.ruleSets || [];
+    $('ruleSetsCount').textContent = '(' + rsets.length + ')';
+    const rsBody = $('ruleSetsBody');
+    rsBody.innerHTML = '';
+    if (rsets.length === 0) {
+      rsBody.innerHTML = '<tr><td colspan="7" class="empty">暂未在 rc 中配置 ruleSet</td></tr>';
+    } else {
+      const actBadge = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-blocked' };
+      const actText = { direct: '直连 (direct)', proxy: '代理 (proxy)', block: '拦截 (block)' };
+      rsets.forEach((rs) => {
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td'); tdName.className = 'mono'; tdName.textContent = rs.name;
+        const tdAct = document.createElement('td');
+        const b = document.createElement('span');
+        b.className = 'pill ' + (actBadge[rs.action] || 'pill-info');
+        b.textContent = actText[rs.action] || rs.action;
+        tdAct.appendChild(b);
+        const tdFmt = document.createElement('td'); tdFmt.className = 'mono'; tdFmt.textContent = (rs.format || 'auto').toUpperCase() + (rs.remote ? ' · 在线' : ' · 本地');
+        const tdSrc = document.createElement('td'); tdSrc.className = 'mono muted'; tdSrc.textContent = rs.source;
+        const tdCnt = document.createElement('td'); tdCnt.className = 'mono'; tdCnt.textContent = String(rs.ruleCount || 0);
+        const tdTime = document.createElement('td'); tdTime.className = 'mono muted';
+        tdTime.textContent = rs.lastUpdated ? rs.lastUpdated.replace('T', ' ').replace(/Z|[+-]\d{2}:\d{2}$/, '') : '-';
+        const tdSt = document.createElement('td');
+        const sp = document.createElement('span');
+        if (rs.lastError) {
+          sp.className = 'pill pill-bad';
+          sp.textContent = rs.loaded ? '更新失败 (用缓存)' : '加载失败';
+          sp.title = rs.lastError;
+        } else if (rs.loaded) {
+          sp.className = 'pill pill-ok';
+          sp.textContent = '已就绪';
+        } else {
+          sp.className = 'pill pill-info';
+          sp.textContent = '等待拉取';
+        }
+        tdSt.appendChild(sp);
+        if (rs.lastError) {
+          const errDiv = document.createElement('div');
+          errDiv.className = 'muted';
+          errDiv.textContent = rs.lastError;
+          tdSt.appendChild(errDiv);
+        }
+        tr.append(tdName, tdAct, tdFmt, tdSrc, tdCnt, tdTime, tdSt);
+        rsBody.appendChild(tr);
+      });
+    }
   }
 
   function renderRuleList(box, items, currentKind) {
@@ -545,7 +619,7 @@
     btn.addEventListener('click', () => {
       activeTab = btn.dataset.tab;
       document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      ['events', 'temp', 'rules'].forEach((name) => {
+      ['events', 'temp', 'rules', 'rulesets'].forEach((name) => {
         $('tab-' + name).style.display = (name === activeTab) ? '' : 'none';
       });
     });
@@ -559,6 +633,19 @@
   $('reloadBtn').addEventListener('click', async () => {
     try { await apiPost('/api/reload'); showToast('已重载规则与 PAC'); await refreshAll(); }
     catch (e) { showToast(e.message, true); }
+  });
+  $('updateRuleSetsBtn').addEventListener('click', async () => {
+    const btn = $('updateRuleSetsBtn');
+    btn.disabled = true;
+    try {
+      await apiPost('/api/rulesets/update');
+      showToast('规则集更新检查完成');
+      await refreshAll();
+    } catch (e) {
+      showToast('更新失败: ' + e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
   });
   $('resetNetBtn').addEventListener('click', async () => {
     try { await apiPost('/api/reset-network'); showToast('已重置网络状态与连接池'); await refreshAll(); }
