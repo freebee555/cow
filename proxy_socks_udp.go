@@ -986,6 +986,7 @@ func (s *socksUDPSession) pumpUpstreamReplies(pc net.PacketConn, expectedRelay n
 }
 
 func (s *socksUDPSession) run() {
+	defer recoverGoroutine("socksUDPSession.run")
 	// RFC 1928 §6: UDP association terminates when the TCP control connection closes.
 	s.wg.Add(1)
 	go func() {

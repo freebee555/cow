@@ -295,21 +295,21 @@ func calcRequestDigest(kv map[string]string, ha1, method string) string {
 }
 
 func checkProxyAuthorization(conn *clientConn, r *Request) error {
+	arr := strings.SplitN(strings.TrimSpace(r.ProxyAuthorization), " ", 2)
+	scheme := strings.ToLower(strings.TrimSpace(arr[0]))
 	if debug {
-		debug.Printf("cli(%s) authorization: %s\n", conn.RemoteAddr(), r.ProxyAuthorization)
+		debug.Printf("cli(%s) authorization scheme: %s\n", conn.RemoteAddr(), scheme)
 	}
 
-	arr := strings.SplitN(r.ProxyAuthorization, " ", 2)
 	if len(arr) != 2 {
-		return errors.New("auth: malformed ProxyAuthorization header: " + r.ProxyAuthorization)
+		return errors.New("auth: malformed ProxyAuthorization header")
 	}
-	authMethod := strings.ToLower(strings.TrimSpace(arr[0]))
-	if authMethod == "digest" {
+	if scheme == "digest" {
 		return authDigest(conn, r, arr[1])
-	} else if authMethod == "basic" {
+	} else if scheme == "basic" {
 		return authBasic(conn, arr[1])
 	}
-	return errors.New("auth: method " + arr[0] + " unsupported, must use digest")
+	return errors.New("auth: method " + scheme + " unsupported, must use digest")
 }
 
 func authPort(localAddr, remoteAddr net.Addr, user string, au *authUser) error {

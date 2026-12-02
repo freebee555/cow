@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1187,5 +1188,166 @@ func TestRuleSetNamedProxyRoutingAndNoFallback(t *testing.T) {
 	c.Close()
 	if pB.calls.Load() != 1 {
 		t.Fatalf("expected positional proxy1 call count 1, got %d", pB.calls.Load())
+	}
+}
+
+func TestTryUpdateAllAndWebConflictWhenBusy(t *testing.T) {
+	origConfig := config
+	origAuth := auth
+	origRM := ruleManager
+	defer func() {
+		config = origConfig
+		auth = origAuth
+		ruleManager = origRM
+	}()
+
+	initConfig("")
+	config.WebAuth = ""
+	auth.required = false
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	rm := newRuleManager()
+	rm.httpGet = func(ctx context.Context, rawURL string) ([]byte, error) {
+		close(entered)
+		<-release
+		return []byte(`{"version":2,"rules":[{"domain_suffix":"busy-ok.cn"}]}`), nil
+	}
+	rm.LoadInitial([]RuleSetConfig{{
+		Name:   "busy-rs",
+		Action: RuleActionDirect,
+		Format: "json",
+		Source: "https://example.com/busy.json",
+		Remote: true,
+	}}, t.TempDir())
+	ruleManager = rm
+
+	firstDone := make(chan []RuleSetStatus, 1)
+	go func() {
+		firstDone <- rm.UpdateAll(context.Background(), true)
+	}()
+
+	<-entered
+
+	// TryUpdateAll should return immediately with started=false
+	_, started := rm.TryUpdateAll(context.Background(), true)
+	if started {
+		close(release)
+		t.Fatal("expected TryUpdateAll to return started=false while update in progress")
+	}
+
+	// Web endpoint /api/rulesets/update should return 409 Conflict instead of blocking
+	h := newWebHandler()
+	req := httptest.NewRequest(http.MethodPost, "/api/rulesets/update", nil)
+	req.Header.Set("X-COW-CSRF", "1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		close(release)
+		t.Fatalf("expected HTTP 409 Conflict when busy, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	close(release)
+	sts := <-firstDone
+	if len(sts) != 1 || !sts[0].Loaded {
+		t.Fatalf("unexpected statuses after first update completed: %+v", sts)
+	}
+}
+
+func TestSRSAndJSONDepthLimitsAndNonBlockingReloadLocal(t *testing.T) {
+	// 1. Deeply nested SRS (> srsMaxRuleDepth) must be rejected safely
+	var srsBody bytes.Buffer
+	_ = writeUvarint(&srsBody, 1)
+	for i := 0; i <= srsMaxRuleDepth+2; i++ {
+		srsBody.WriteByte(srsRuleTypeLogical)
+		srsBody.WriteByte(srsLogicalOr)
+		_ = writeUvarint(&srsBody, 1)
+	}
+	srsBody.WriteByte(srsRuleTypeDefault)
+	srsBody.WriteByte(srsItemNetwork)
+	writeTestVarStringSlice(&srsBody, []string{"tcp"})
+	srsBody.WriteByte(srsItemFinal)
+	srsBody.WriteByte(0)
+	for i := 0; i <= srsMaxRuleDepth+2; i++ {
+		srsBody.WriteByte(0)
+	}
+	if _, _, err := parseRuleSetBytes(buildTestSRSBinary(t, 2, srsBody.Bytes()), "srs"); err == nil {
+		t.Fatal("expected deeply nested SRS ruleSet to be rejected")
+	}
+
+	// 2. Deeply nested JSON (> srsMaxRuleDepth) must be rejected safely
+	var jsonBuf strings.Builder
+	jsonBuf.WriteString(`{"version":2,"rules":[`)
+	for i := 0; i <= srsMaxRuleDepth+2; i++ {
+		jsonBuf.WriteString(`{"type":"logical","mode":"or","rules":[`)
+	}
+	jsonBuf.WriteString(`{"domain":"deep.example.com"}`)
+	for i := 0; i <= srsMaxRuleDepth+2; i++ {
+		jsonBuf.WriteString(`]}`)
+	}
+	jsonBuf.WriteString(`]}`)
+	if _, _, err := parseRuleSetBytes([]byte(jsonBuf.String()), "json"); err == nil {
+		t.Fatal("expected deeply nested JSON ruleSet to be rejected")
+	}
+
+	// 3. readFileLimited rejects oversized files
+	dir := t.TempDir()
+	bigFile := filepath.Join(dir, "big.json")
+	_ = os.WriteFile(bigFile, bytes.Repeat([]byte("a"), 256), 0644)
+	if _, err := readFileLimited(bigFile, 64); err == nil {
+		t.Fatal("expected readFileLimited to reject file > 64 bytes")
+	}
+
+	// 4. ReloadLocal runs immediately without blocking behind an in-flight remote UpdateAll
+	localFile := filepath.Join(dir, "local.json")
+	_ = os.WriteFile(localFile, []byte(`{"version":2,"rules":[{"domain_suffix":"v1.local"}]}`), 0644)
+
+	enteredRemote := make(chan struct{})
+	releaseRemote := make(chan struct{})
+	rm := newRuleManager()
+	rm.httpGet = func(ctx context.Context, rawURL string) ([]byte, error) {
+		close(enteredRemote)
+		<-releaseRemote
+		return []byte(`{"version":2,"rules":[{"domain_suffix":"remote-ok.test"}]}`), nil
+	}
+	rm.LoadInitial([]RuleSetConfig{
+		{Name: "remote-slow", Action: RuleActionProxy, Format: "json", Source: "https://example.com/slow.json", Remote: true},
+		{Name: "local-fast", Action: RuleActionDirect, Format: "json", Source: localFile},
+	}, t.TempDir())
+
+	remoteDone := make(chan []RuleSetStatus, 1)
+	go func() {
+		remoteDone <- rm.UpdateAll(context.Background(), true)
+	}()
+	<-enteredRemote
+
+	// Modify local file and call ReloadLocal WHILE remote UpdateAll is blocked!
+	_ = os.WriteFile(localFile, []byte(`{"version":2,"rules":[{"domain_suffix":"v2.local"}]}`), 0644)
+	reloadDone := make(chan struct{})
+	go func() {
+		rm.ReloadLocal()
+		close(reloadDone)
+	}()
+	select {
+	case <-reloadDone:
+	case <-time.After(1 * time.Second):
+		close(releaseRemote)
+		t.Fatal("ReloadLocal blocked behind in-flight remote UpdateAll")
+	}
+
+	if act, _, ok := rm.Match("sub.v2.local", 443, "tcp"); !ok || act != RuleActionDirect {
+		close(releaseRemote)
+		t.Fatalf("expected updated local rule active immediately, got ok=%v act=%q", ok, act)
+	}
+
+	close(releaseRemote)
+	<-remoteDone
+
+	// Remote merge must preserve local v2 rule rather than overwriting it with stale v1!
+	if act, _, ok := rm.Match("sub.v2.local", 443, "tcp"); !ok || act != RuleActionDirect {
+		t.Fatalf("expected remote UpdateAll merge to preserve local v2 rule, got ok=%v act=%q", ok, act)
+	}
+	if act, _, ok := rm.Match("sub.remote-ok.test", 443, "tcp"); !ok || act != RuleActionProxy {
+		t.Fatalf("expected remote rule updated too, got ok=%v act=%q", ok, act)
 	}
 }

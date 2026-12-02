@@ -64,7 +64,7 @@ esac
 
 if [[ -z "$BIN_PATH" ]]; then
     for candidate in \
-        "$REPO_ROOT/dist/cow-1.1-linux-$GOARCH" \
+        "$REPO_ROOT/dist/cow-1.1.2-linux-$GOARCH" \
         "$REPO_ROOT/cow" \
         "$PWD/cow"; do
         if [[ -f "$candidate" ]]; then

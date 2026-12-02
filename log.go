@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	runtimeDebug "runtime/debug"
 )
 
 type infoLogging bool
@@ -126,4 +127,10 @@ func Fatal(args ...interface{}) {
 func Fatalf(format string, args ...interface{}) {
 	fmt.Printf(format, args...)
 	os.Exit(1)
+}
+
+func recoverGoroutine(label string) {
+	if r := recover(); r != nil {
+		errl.Printf("PANIC recovered in %s: %v\n%s\n", label, r, runtimeDebug.Stack())
+	}
 }

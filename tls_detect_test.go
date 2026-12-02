@@ -361,3 +361,45 @@ func TestHTTPConnectTLSHijackAndClientCertAlert(t *testing.T) {
 		}
 	})
 }
+
+func TestTLSReplay0RTTAndSegmentedSniffing(t *testing.T) {
+	hello := sampleTLSClientHello()
+	if !isSafeReplayableTLSClientHello(hello) {
+		t.Fatal("expected pure ClientHello to be replay-safe")
+	}
+
+	// TLS 1.3 middlebox compatibility ChangeCipherSpec record after ClientHello is safe
+	helloPlusCCS := append(append([]byte(nil), hello...), 0x14, 0x03, 0x03, 0x00, 0x01, 0x01)
+	if !isSafeReplayableTLSClientHello(helloPlusCCS) {
+		t.Fatal("expected ClientHello + ChangeCipherSpec to be replay-safe")
+	}
+
+	// ClientHello + TLS 0-RTT Application Data (0x17) must NEVER be replayed
+	helloPlus0RTT := append(append([]byte(nil), hello...), 0x17, 0x03, 0x03, 0x00, 0x05, 'a', 'b', 'c', 'd', 'e')
+	if isSafeReplayableTLSClientHello(helloPlus0RTT) {
+		t.Fatal("expected ClientHello followed by 0-RTT AppData (0x17) to be rejected")
+	}
+
+	// ClientHello + incomplete trailing record header must be rejected
+	helloPlusPartial := append(append([]byte(nil), hello...), 0x17, 0x03)
+	if isSafeReplayableTLSClientHello(helloPlusPartial) {
+		t.Fatal("expected ClientHello followed by trailing partial record header to be rejected")
+	}
+
+	// Segmented prefix sniffing (2 bytes + 4 bytes) confirms TLS ClientHello
+	var sniffer tlsPrefixSniffer
+	confirmed, nonTLS := sniffer.Feed(hello[:2])
+	if confirmed || nonTLS || sniffer.decided {
+		t.Fatalf("expected needMore after 2 bytes, got confirmed=%v nonTLS=%v decided=%v", confirmed, nonTLS, sniffer.decided)
+	}
+	confirmed, nonTLS = sniffer.Feed(hello[2:6])
+	if !confirmed || nonTLS || !sniffer.decided || !sniffer.isTLS {
+		t.Fatalf("expected TLS ClientHello confirmed after 6 bytes, got confirmed=%v nonTLS=%v", confirmed, nonTLS)
+	}
+
+	var nonTLSSniffer tlsPrefixSniffer
+	confirmed, nonTLS = nonTLSSniffer.Feed([]byte("GET / HTTP/1.1\r\n"))
+	if confirmed || !nonTLS || !nonTLSSniffer.decided || nonTLSSniffer.isTLS {
+		t.Fatal("expected immediate non-TLS classification for HTTP payload")
+	}
+}

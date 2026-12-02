@@ -432,3 +432,173 @@ func TestSocksAndConnectNonTLSNotReplayed(t *testing.T) {
 		}
 	})
 }
+
+func TestConnPoolRoutingIsolationAndBlockEnforcement(t *testing.T) {
+	origParent := parentProxy
+	origDirect := directDialer
+	origSS := siteStat
+	origConfig := config
+	origRM := ruleManager
+	origPool := connPool
+	defer func() {
+		connPool.CloseAll()
+		connPool = origPool
+		parentProxy = origParent
+		directDialer = origDirect
+		siteStat = origSS
+		config = origConfig
+		ruleManager = origRM
+	}()
+
+	initConfig("")
+	siteStat = newSiteStat()
+	siteStat.load("")
+	connPool = &ConnPool{idleConn: map[string]chan *serverConn{}}
+
+	var proxyDials atomic.Int32
+	parentProxy = &mockParentPoolForRetry{
+		dial: func(u *URL) (net.Conn, error) {
+			proxyDials.Add(1)
+			_, cli := net.Pipe()
+			return socksConn{Conn: cli, parent: newSocksParent("127.0.0.1:1080")}, nil
+		},
+	}
+
+	u, _ := ParseRequestURI("http://isolated.example.com/resource")
+	si := siteStat.GetVisitCnt(u)
+	_, pooledDirect := net.Pipe()
+	pooledSV := newServerConn(directConn{pooledDirect}, u.HostPort, si)
+	pooledSV.willCloseOn = time.Now().Add(10 * time.Second)
+	connPool.Put(pooledSV)
+
+	cliApp, cliConn := net.Pipe()
+	defer cliApp.Close()
+	defer cliConn.Close()
+	cc := &clientConn{Conn: cliConn}
+
+	// 1. Add block ruleSet -> GET must be blocked (errPageSent), NOT reuse pooledDirect!
+	go func() {
+		_, _ = io.Copy(io.Discard, cliApp)
+	}()
+	rmBlock := newRuleManager()
+	blockRules, _, _ := parseRuleSetBytes([]byte(`{"version":2,"rules":[{"domain":"isolated.example.com"}]}`), "json")
+	rmBlock.snapshot.Store(&ruleSnapshot{
+		sets: []*compiledRuleSet{{cfg: RuleSetConfig{Name: "blk", Action: RuleActionBlock}, rules: blockRules, loaded: true}},
+	})
+	ruleManager = rmBlock
+	if _, err := cc.getServerConn(&Request{Method: "GET", URL: u}); err != errPageSent {
+		t.Fatalf("expected errPageSent when blocked even with pooled direct conn, got %v", err)
+	}
+
+	// 2. Switch ruleSet to proxy -> GET must NOT reuse pooledDirect; must dial proxy and pool under proxy key
+	rmProxy := newRuleManager()
+	rmProxy.snapshot.Store(&ruleSnapshot{
+		sets: []*compiledRuleSet{{cfg: RuleSetConfig{Name: "prx", Action: RuleActionProxy}, rules: blockRules, loaded: true}},
+	})
+	ruleManager = rmProxy
+	svProxy, err := cc.getServerConn(&Request{Method: "GET", URL: u})
+	if err != nil {
+		t.Fatalf("getServerConn proxy: %v", err)
+	}
+	wantProxyKey := u.HostPort + "|proxy:" + string(RuleActionProxy)
+	if svProxy == pooledSV || proxyDials.Load() != 1 || svProxy.poolKey != wantProxyKey {
+		t.Fatalf("expected fresh proxy conn with poolKey=%q, got same=%v dials=%d key=%q",
+			wantProxyKey, svProxy == pooledSV, proxyDials.Load(), svProxy.poolKey)
+	}
+	svProxy.willCloseOn = time.Now().Add(10 * time.Second)
+	connPool.Put(svProxy)
+
+	// Next GET under same proxy route reuses svProxy without new dial
+	svProxy2, err := cc.getServerConn(&Request{Method: "GET", URL: u})
+	if err != nil || svProxy2 != svProxy || proxyDials.Load() != 1 {
+		t.Fatalf("expected second GET to reuse svProxy, err=%v same=%v dials=%d", err, svProxy2 == svProxy, proxyDials.Load())
+	}
+	svProxy2.Close()
+}
+
+type dataAndEOFReader struct {
+	net.Conn
+	data []byte
+	sent bool
+}
+
+func (r *dataAndEOFReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, r.data)
+		return n, io.EOF
+	}
+	return 0, io.EOF
+}
+
+func TestRelayTailDataWithEOFAndStalledWriteCleanup(t *testing.T) {
+	// 1. Read returning (n > 0, io.EOF) must still forward all n bytes to client
+	cliApp, cliProxy := net.Pipe()
+	defer cliApp.Close()
+	srvA, srvB := net.Pipe()
+	defer srvA.Close()
+	defer srvB.Close()
+
+	sv := newServerConn(&dataAndEOFReader{Conn: srvA, data: []byte("final-chunk")}, "tail.test:443", &VisitCnt{})
+	cc := newClientConn(cliProxy, nil)
+	defer cc.Close()
+	u, _ := ParseRequestURI("https://tail.test:443")
+	var req Request
+	req.reset()
+	req.Method = "CONNECT"
+	req.URL = u
+	req.isConnect = true
+	defer req.releaseBuf()
+
+	copyDone := make(chan error, 1)
+	go func() {
+		copyDone <- copyServer2Client(sv, cc, &req)
+	}()
+
+	got := make([]byte, 32)
+	cliApp.SetReadDeadline(time.Now().Add(time.Second))
+	n, err := cliApp.Read(got)
+	if err != nil || string(got[:n]) != "final-chunk" {
+		t.Fatalf("expected final-chunk forwarded on Read(n>0, io.EOF), got %q err=%v", string(got[:n]), err)
+	}
+	if cerr := <-copyDone; cerr != io.EOF {
+		t.Fatalf("expected io.EOF after flushing final-chunk, got %v", cerr)
+	}
+
+	// 2. doConnect must not deadlock if copyClient2Server is blocked in sv.Write() when copyServer2Client finishes
+	cApp, cProxy := net.Pipe()
+	defer cApp.Close()
+	// Make cApp buffer available so write 200 Tunnel established succeeds
+	sProxy, sRemote := net.Pipe()
+	defer sRemote.Close()
+
+	svStall := newServerConn(directConn{sProxy}, "stall.test:443", &VisitCnt{})
+	ccStall := newClientConn(cProxy, nil)
+	defer ccStall.Close()
+	var reqStall Request
+	reqStall.reset()
+	reqStall.Method = "CONNECT"
+	reqStall.URL = u
+	reqStall.isConnect = true
+	defer reqStall.releaseBuf()
+
+	connectDone := make(chan error, 1)
+	go func() {
+		connectDone <- svStall.doConnect(&reqStall, ccStall)
+	}()
+
+	// Drain 200 Tunnel established, then send payload that blocks in sv.Write() because sRemote never reads!
+	respBuf := make([]byte, 128)
+	_, _ = cApp.Read(respBuf)
+	_, _ = cApp.Write([]byte("blocked-write-payload"))
+
+	// Now sRemote closes immediately without reading -> copyServer2Client returns -> doConnect must unblock sv.Write() and exit!
+	time.Sleep(20 * time.Millisecond)
+	sRemote.Close()
+
+	select {
+	case <-connectDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("doConnect deadlocked waiting for stalled sv.Write goroutine")
+	}
+}

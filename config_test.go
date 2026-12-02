@@ -286,3 +286,15 @@ ruleSet = proxy2 https://example.com/c.json
 		t.Fatalf("unexpected parsed ruleSets: %+v", config.RuleSets)
 	}
 }
+
+func TestRedactProxyURL(t *testing.T) {
+	if got := redactProxyURL("socks5://alice:secret@1.2.3.4:1080"); got != "socks5://***@1.2.3.4:1080" {
+		t.Fatalf("got %q", got)
+	}
+	if got := redactProxyURL("socks5://1.2.3.4:1080"); got != "socks5://1.2.3.4:1080" {
+		t.Fatalf("got %q", got)
+	}
+	if got := redactProxyURL("user:p@ss@host:1080"); got != "***@host:1080" {
+		t.Fatalf("got %q", got)
+	}
+}

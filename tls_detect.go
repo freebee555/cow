@@ -14,6 +14,96 @@ func isTLSClientHello(b []byte) bool {
 		b[5] == 0x01 // HandshakeType: ClientHello
 }
 
+// classifyTLSClientPrefix classifies an initial chunk of client bytes as a
+// TLS ClientHello (true, false), non-TLS (false, false), or too short to decide (false, true).
+func classifyTLSClientPrefix(b []byte) (isTLS bool, needMore bool) {
+	if len(b) == 0 {
+		return false, true
+	}
+	if b[0] != 0x16 {
+		return false, false
+	}
+	if len(b) == 1 {
+		return false, true
+	}
+	if b[1] != 0x03 {
+		return false, false
+	}
+	if len(b) == 2 {
+		return false, true
+	}
+	if b[2] > 0x04 {
+		return false, false
+	}
+	if len(b) < 6 {
+		return false, true
+	}
+	return b[5] == 0x01, false
+}
+
+// tlsPrefixSniffer buffers up to the first 6 client-to-server bytes across TCP segments
+// to determine whether a tunnel begins with a TLS ClientHello.
+type tlsPrefixSniffer struct {
+	buf     [6]byte
+	n       int
+	decided bool
+	isTLS   bool
+}
+
+func (s *tlsPrefixSniffer) Feed(chunk []byte) (confirmedTLS bool, decidedNonTLS bool) {
+	if s.decided || len(chunk) == 0 {
+		return false, false
+	}
+	copied := copy(s.buf[s.n:], chunk)
+	s.n += copied
+	isTLS, needMore := classifyTLSClientPrefix(s.buf[:s.n])
+	if !needMore {
+		s.decided = true
+		s.isTLS = isTLS
+		return isTLS, !isTLS
+	}
+	return false, false
+}
+
+// isSafeReplayableTLSClientHello reports whether b contains only an initial
+// TLS ClientHello handshake record (plus optional TLS 1.3 ChangeCipherSpec),
+// rejecting buffers that include TLS 0-RTT Application Data (0x17) or trailing ambiguous bytes.
+func isSafeReplayableTLSClientHello(b []byte) bool {
+	if !isTLSClientHello(b) {
+		return false
+	}
+	const maxTLSRecordPayload = 18432 // RFC 8446 max record length + cipher overhead
+
+	recLen := int(b[3])<<8 | int(b[4])
+	if recLen == 0 || recLen > maxTLSRecordPayload {
+		return false
+	}
+	pos := 5 + recLen
+	if pos >= len(b) {
+		return true
+	}
+	for pos < len(b) {
+		if len(b)-pos < 5 {
+			// Incomplete record header after ClientHello: cannot verify it isn't 0-RTT AppData.
+			return false
+		}
+		ct := b[pos]
+		// Only allow Handshake (0x16) or ChangeCipherSpec (0x14); reject AppData (0x17) and alerts.
+		if ct != 0x16 && ct != 0x14 {
+			return false
+		}
+		if b[pos+1] != 0x03 || b[pos+2] > 0x04 {
+			return false
+		}
+		rlen := int(b[pos+3])<<8 | int(b[pos+4])
+		if rlen == 0 || rlen > maxTLSRecordPayload {
+			return false
+		}
+		pos += 5 + rlen
+	}
+	return true
+}
+
 // detectTLSHijackServerReply inspects the first bytes returned by a direct server
 // in response to a TLS ClientHello. It flags middlebox plaintext HTTP/HTML
 // injection, unexpected TLS fatal alerts, or non-TLS payloads.

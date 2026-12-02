@@ -200,3 +200,57 @@ func TestEstimateReqFormat(t *testing.T) {
 		t.Errorf("estimate request missing valid User-Agent header: %q", req)
 	}
 }
+
+func TestParseHeaderLimits(t *testing.T) {
+	t.Run("rejects excessive header lines", func(t *testing.T) {
+		var sb strings.Builder
+		for i := 0; i < maxHTTPHeaderLines+1; i++ {
+			sb.WriteString("X-Hdr: v\r\n")
+		}
+		sb.WriteString("\r\n")
+
+		var h Header
+		var raw bytes.Buffer
+		err := h.parseHeader(bufio.NewReader(strings.NewReader(sb.String())), &raw, nil)
+		if err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("expected header too large error for %d lines, got %v", maxHTTPHeaderLines+1, err)
+		}
+	})
+
+	t.Run("rejects excessive header bytes", func(t *testing.T) {
+		longVal := strings.Repeat("a", 2048)
+		var sb strings.Builder
+		for i := 0; i < 36; i++ {
+			sb.WriteString("X-Big: ")
+			sb.WriteString(longVal)
+			sb.WriteString("\r\n")
+		}
+		sb.WriteString("\r\n")
+
+		var h Header
+		var raw bytes.Buffer
+		err := h.parseHeader(bufio.NewReader(strings.NewReader(sb.String())), &raw, nil)
+		if err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("expected header too large error for > %d bytes, got %v", maxHTTPHeaderBytes, err)
+		}
+	})
+
+	t.Run("rejects excessive folded continuation header", func(t *testing.T) {
+		chunk := strings.Repeat("b", 2048)
+		var sb strings.Builder
+		sb.WriteString("X-Fold: start\r\n")
+		for i := 0; i < 36; i++ {
+			sb.WriteString(" ")
+			sb.WriteString(chunk)
+			sb.WriteString("\r\n")
+		}
+		sb.WriteString("\r\n")
+
+		var h Header
+		var raw bytes.Buffer
+		err := h.parseHeader(bufio.NewReader(strings.NewReader(sb.String())), &raw, nil)
+		if err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("expected folded header too large error, got %v", err)
+		}
+	})
+}

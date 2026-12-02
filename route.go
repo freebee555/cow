@@ -11,11 +11,18 @@ import (
 
 var directDialer = connectDirect
 
+func enableTCPKeepAlive(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+}
+
 func connectDirect2(url *URL, siteInfo *VisitCnt, recursive bool) (net.Conn, error) {
 	var c net.Conn
 	var err error
 	if siteInfo.AlwaysDirect() {
-		c, err = net.Dial("tcp", url.HostPort)
+		c, err = net.DialTimeout("tcp", url.HostPort, maxTimeout)
 	} else {
 		to := getDialTimeout()
 		if siteInfo.OnceBlocked() && to >= defaultDialTimeout {
@@ -35,6 +42,7 @@ func connectDirect2(url *URL, siteInfo *VisitCnt, recursive bool) (net.Conn, err
 		}
 		return nil, err
 	}
+	enableTCPKeepAlive(c)
 	return directConn{c}, nil
 }
 
@@ -182,6 +190,24 @@ type routeDecision struct {
 	proxyName string
 }
 
+func routePoolKey(hostPort string, decision routeDecision) string {
+	switch decision.mode {
+	case routeDirect:
+		return hostPort + "|direct"
+	case routeProxyOnly:
+		if decision.proxyName != "" {
+			return hostPort + "|proxy:" + decision.proxyName
+		}
+		return hostPort + "|proxy"
+	case routeProxyWithDirectFallback:
+		return hostPort + "|proxy-fb"
+	case routeBlock:
+		return hostPort + "|block"
+	default:
+		return hostPort + "|direct"
+	}
+}
+
 // decideInitialRouteForURL computes the shared Option B routing policy for both
 // TCP/HTTP tunnels and SOCKS5 UDP associations:
 // explicit direct/blocked overrides > custom ruleSets > alwaysProxy > implicit local/direct > learned stats.
@@ -190,7 +216,7 @@ func decideInitialRouteForURL(url *URL, siteInfo *VisitCnt, hasParent bool, netw
 		if siteInfo.AlwaysDirect() {
 			return routeDecision{mode: routeDirect, reason: "always-direct"}
 		}
-		if siteInfo.AlwaysBlocked() && hasParent {
+		if siteInfo.AlwaysBlocked() {
 			return routeDecision{mode: routeProxyOnly, reason: "always-blocked"}
 		}
 	}

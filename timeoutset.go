@@ -7,8 +7,9 @@ import (
 
 type TimeoutSet struct {
 	sync.RWMutex
-	time    map[string]time.Time
-	timeout time.Duration
+	time      map[string]time.Time
+	timeout   time.Duration
+	lastPrune time.Time
 }
 
 func NewTimeoutSet(timeout time.Duration) *TimeoutSet {
@@ -18,9 +19,21 @@ func NewTimeoutSet(timeout time.Duration) *TimeoutSet {
 	return ts
 }
 
+func (ts *TimeoutSet) pruneExpiredLocked(now time.Time) {
+	for k, t := range ts.time {
+		if now.Sub(t) > ts.timeout {
+			delete(ts.time, k)
+		}
+	}
+	ts.lastPrune = now
+}
+
 func (ts *TimeoutSet) add(key string) {
 	now := time.Now()
 	ts.Lock()
+	if len(ts.time) >= 128 && (now.Sub(ts.lastPrune) >= time.Minute || len(ts.time) >= 1024) {
+		ts.pruneExpiredLocked(now)
+	}
 	ts.time[key] = now
 	ts.Unlock()
 }

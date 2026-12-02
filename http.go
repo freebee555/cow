@@ -545,8 +545,12 @@ func readContinuedLineSlice(r *bufio.Reader) ([]byte, error) {
 		if err != nil {
 			break
 		}
+		trimmedCont := TrimTrailingSpace(line)
+		if len(buf)+1+len(trimmedCont)+2 > maxHTTPHeaderBytes {
+			return nil, errors.New("http header too large")
+		}
 		buf = append(buf, ' ')
-		buf = append(buf, TrimTrailingSpace(line)...)
+		buf = append(buf, trimmedCont...)
 	}
 	buf = append(buf, '\r', '\n')
 	return buf, nil
@@ -569,13 +573,25 @@ func skipSpace(r *bufio.Reader) int {
 	return n
 }
 
+const (
+	maxHTTPHeaderLines = 256
+	maxHTTPHeaderBytes = 64 << 10
+)
+
 // Only add headers that are of interest for a proxy into request/response's header map.
 func (h *Header) parseHeader(reader *bufio.Reader, raw *bytes.Buffer, url *URL) (err error) {
 	h.ContLen = -1
+	lines := 0
+	totalBytes := 0
 	for {
 		var line, name, val []byte
 		if line, err = readContinuedLineSlice(reader); err != nil || len(line) == 0 {
 			return
+		}
+		lines++
+		totalBytes += len(line)
+		if lines > maxHTTPHeaderLines || totalBytes > maxHTTPHeaderBytes {
+			return errors.New("http header too large")
 		}
 		if name, val, err = splitHeader(line); err != nil {
 			errl.Printf("split header %v\nline: %s\nraw header:\n%s\n", err, line, raw.Bytes())

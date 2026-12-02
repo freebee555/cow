@@ -69,25 +69,27 @@ func (mp *mixedProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 	info.Printf("COW %s listen mixed (http+socks5) %s, PAC url %s\n",
 		version, mp.hp.addr, mp.hp.pacURL())
 
+	var acceptBackoff acceptErrorBackoff
 	for {
 		conn, err := ln.Accept()
 		if err != nil && !exit.Load() {
-			errl.Printf("mixed proxy(%s) accept %v\n", ln.Addr(), err)
-			if isErrTooManyOpenFd(err) {
-				connPool.CloseAll()
-			}
-			time.Sleep(time.Millisecond)
+			acceptBackoff.onError("mixed", ln.Addr().String(), err)
 			continue
 		}
+		acceptBackoff.reset()
 		if exit.Load() {
 			debug.Println("exiting the mixed listener")
 			break
+		}
+		if !prepareAcceptedClientConn(conn, "mixed") {
+			continue
 		}
 		go handleMixedConnection(conn, mp.hp)
 	}
 }
 
 func handleMixedConnection(conn net.Conn, hp *httpProxy) {
+	defer recoverGoroutine("mixed handleMixedConnection")
 	conn.SetReadDeadline(time.Now().Add(clientConnTimeout))
 	var first [1]byte
 	if _, err := io.ReadFull(conn, first[:]); err != nil {

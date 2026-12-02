@@ -259,7 +259,16 @@ func newWebHandler() http.Handler {
 		if !requirePOSTAndCSRF(w, r) {
 			return
 		}
-		statuses := ruleManager.UpdateAll(r.Context(), true)
+		statuses, started := ruleManager.TryUpdateAll(r.Context(), true)
+		if !started {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"ok":       false,
+				"busy":     true,
+				"error":    "规则集正在更新中，请稍候",
+				"ruleSets": statuses,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
 			"ruleSets": statuses,

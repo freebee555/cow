@@ -2,7 +2,7 @@
 
 COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网站，仅对需要翻墙的网站使用二级代理。
 
-当前版本：1.1  (modernized)
+当前版本：1.1.2  (modernized)
 
 ## 功能
 
@@ -118,7 +118,7 @@ Web 面板直接编译进单个 `cow` 可执行文件，无需任何额外前端
 
 2. **Linux systemd 一键安装部署**（使用仓库自带 [install-service.sh](script/install-service.sh) 与 [cow.service](doc/systemd/cow.service)）：
    ```bash
-   sudo ./script/install-service.sh --binary ./cow-1.1-linux-amd64 --proxy socks5://127.0.0.1:1080
+   sudo ./script/install-service.sh --binary ./cow-1.1.2-linux-amd64 --proxy socks5://127.0.0.1:1080
    ```
    脚本会自动安装到 `/usr/local/bin/cow`，初始化 `/etc/cow/rc`（随机生成 `webAuth` 密码）并注册开机自启 systemd 服务；后续修改规则可执行 `sudo systemctl reload cow`（`SIGHUP` 不中断现有连接）。
 

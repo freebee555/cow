@@ -325,7 +325,10 @@ type jsonRuleNode struct {
 	NetworkIsConstrained *bool           `json:"network_is_constrained"`
 }
 
-func compileJSONRuleNode(node jsonRuleNode) (compiledRule, error) {
+func compileJSONRuleNode(node jsonRuleNode, depth int) (compiledRule, error) {
+	if depth > srsMaxRuleDepth {
+		return compiledRule{}, fmt.Errorf("JSON logical rule nesting depth exceeds limit (%d)", srsMaxRuleDepth)
+	}
 	if strings.EqualFold(node.Type, "logical") {
 		mode := strings.ToLower(strings.TrimSpace(node.Mode))
 		if mode != "and" && mode != "or" {
@@ -333,7 +336,7 @@ func compileJSONRuleNode(node jsonRuleNode) (compiledRule, error) {
 		}
 		subs := make([]compiledRule, 0, len(node.Rules))
 		for _, sub := range node.Rules {
-			cs, err := compileJSONRuleNode(sub)
+			cs, err := compileJSONRuleNode(sub, depth+1)
 			if err != nil {
 				return compiledRule{}, err
 			}
@@ -409,7 +412,7 @@ func parseJSONRuleSet(data []byte) ([]compiledRule, error) {
 	}
 	rules := make([]compiledRule, 0, len(f.Rules))
 	for i, node := range f.Rules {
-		cr, err := compileJSONRuleNode(node)
+		cr, err := compileJSONRuleNode(node, 0)
 		if err != nil {
 			return nil, fmt.Errorf("compile JSON rule #%d: %w", i, err)
 		}
@@ -521,6 +524,7 @@ type RuleManager struct {
 	snapshot atomic.Pointer[ruleSnapshot]
 
 	updateMu sync.Mutex
+	snapMu   sync.Mutex
 	cacheDir string
 	httpGet  func(ctx context.Context, rawURL string) ([]byte, error)
 }
@@ -622,11 +626,33 @@ func writeRuleCacheAtomic(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
+func readFileLimited(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if st, err := f.Stat(); err == nil && st.Size() > maxBytes {
+		return nil, fmt.Errorf("ruleSet file exceeds max allowed size (%d bytes)", maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("ruleSet file exceeds max allowed size (%d bytes)", maxBytes)
+	}
+	return data, nil
+}
+
 // LoadInitial populates compiled rule sets from local files and remote cache files
 // immediately on startup without blocking on network access.
 func (rm *RuleManager) LoadInitial(cfgs []RuleSetConfig, cacheDir string) {
 	rm.updateMu.Lock()
 	defer rm.updateMu.Unlock()
+	rm.snapMu.Lock()
+	defer rm.snapMu.Unlock()
 
 	rm.cacheDir = cacheDir
 	sets := make([]*compiledRuleSet, len(cfgs))
@@ -639,7 +665,7 @@ func (rm *RuleManager) LoadInitial(cfgs []RuleSetConfig, cacheDir string) {
 			path = cfg.Source
 		}
 		if path != "" {
-			if data, err := os.ReadFile(path); err == nil {
+			if data, err := readFileLimited(path, maxRuleSetDownloadBytes); err == nil {
 				if rules, actualFmt, perr := parseRuleSetBytes(data, cfg.Format); perr == nil {
 					cs.rules = rules
 					cs.actualFmt = actualFmt
@@ -655,6 +681,9 @@ func (rm *RuleManager) LoadInitial(cfgs []RuleSetConfig, cacheDir string) {
 			} else if !cfg.Remote {
 				cs.lastError = err.Error()
 				errl.Printf("failed to read local ruleSet %q (%s): %v\n", cfg.Name, path, err)
+			} else if !os.IsNotExist(err) {
+				cs.lastError = err.Error()
+				errl.Printf("failed to read cached ruleSet %q (%s): %v\n", cfg.Name, path, err)
 			}
 		}
 		sets[i] = cs
@@ -662,10 +691,30 @@ func (rm *RuleManager) LoadInitial(cfgs []RuleSetConfig, cacheDir string) {
 	rm.snapshot.Store(&ruleSnapshot{sets: sets})
 }
 
+// ReloadLocal refreshes only local ruleSets without waiting on ongoing remote updates.
 func (rm *RuleManager) ReloadLocal() {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	rm.UpdateAll(ctx, false)
+	rm.snapMu.Lock()
+	defer rm.snapMu.Unlock()
+
+	cur := rm.snapshot.Load()
+	if cur == nil || len(cur.sets) == 0 {
+		return
+	}
+	nextSets := make([]*compiledRuleSet, len(cur.sets))
+	changed := false
+	for i, existing := range cur.sets {
+		cs := cloneRuleSetEntry(existing)
+		nextSets[i] = cs
+		if cs.cfg.Remote {
+			continue
+		}
+		rm.updateOneRuleSet(context.Background(), cs, false)
+		changed = true
+	}
+	if changed {
+		rm.snapshot.Store(&ruleSnapshot{sets: nextSets})
+		connPool.CloseAll()
+	}
 }
 
 func cloneRuleSetEntry(cs *compiledRuleSet) *compiledRuleSet {
@@ -696,7 +745,7 @@ func (rm *RuleManager) updateOneRuleSet(ctx context.Context, cs *compiledRuleSet
 		}
 		data, fetchErr = fetchFn(itemCtx, cs.cfg.Source)
 	} else {
-		data, fetchErr = os.ReadFile(cs.cfg.Source)
+		data, fetchErr = readFileLimited(cs.cfg.Source, maxRuleSetDownloadBytes)
 	}
 	if fetchErr != nil {
 		cs.lastError = fetchErr.Error()
@@ -728,7 +777,18 @@ func (rm *RuleManager) updateOneRuleSet(ctx context.Context, cs *compiledRuleSet
 func (rm *RuleManager) UpdateAll(ctx context.Context, includeRemote bool) []RuleSetStatus {
 	rm.updateMu.Lock()
 	defer rm.updateMu.Unlock()
+	return rm.updateAllLocked(ctx, includeRemote)
+}
 
+func (rm *RuleManager) TryUpdateAll(ctx context.Context, includeRemote bool) ([]RuleSetStatus, bool) {
+	if !rm.updateMu.TryLock() {
+		return rm.Statuses(), false
+	}
+	defer rm.updateMu.Unlock()
+	return rm.updateAllLocked(ctx, includeRemote), true
+}
+
+func (rm *RuleManager) updateAllLocked(ctx context.Context, includeRemote bool) []RuleSetStatus {
 	cur := rm.snapshot.Load()
 	if cur == nil || len(cur.sets) == 0 {
 		return []RuleSetStatus{}
@@ -745,6 +805,13 @@ func (rm *RuleManager) UpdateAll(ctx context.Context, includeRemote bool) []Rule
 	}
 	jobs := make(chan int, len(nextSets))
 	for i := range nextSets {
+		if nextSets[i].cfg.Remote && !includeRemote {
+			continue
+		}
+		if !nextSets[i].cfg.Remote && includeRemote {
+			// Local sets can be refreshed concurrently via ReloadLocal without waiting for remote downloads.
+			continue
+		}
 		jobs <- i
 	}
 	close(jobs)
@@ -754,6 +821,7 @@ func (rm *RuleManager) UpdateAll(ctx context.Context, includeRemote bool) []Rule
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer recoverGoroutine("ruleManager.updateWorker")
 			for idx := range jobs {
 				rm.updateOneRuleSet(ctx, nextSets[idx], includeRemote)
 			}
@@ -761,9 +829,24 @@ func (rm *RuleManager) UpdateAll(ctx context.Context, includeRemote bool) []Rule
 	}
 	wg.Wait()
 
-	rm.snapshot.Store(&ruleSnapshot{sets: nextSets})
-	out := make([]RuleSetStatus, len(nextSets))
-	for i, cs := range nextSets {
+	rm.snapMu.Lock()
+	latest := rm.snapshot.Load()
+	merged := make([]*compiledRuleSet, len(nextSets))
+	for i, updated := range nextSets {
+		if latest != nil && i < len(latest.sets) && updated.cfg.Remote && !includeRemote {
+			merged[i] = latest.sets[i]
+		} else if latest != nil && i < len(latest.sets) && !updated.cfg.Remote && includeRemote {
+			merged[i] = latest.sets[i]
+		} else {
+			merged[i] = updated
+		}
+	}
+	rm.snapshot.Store(&ruleSnapshot{sets: merged})
+	rm.snapMu.Unlock()
+	connPool.CloseAll()
+
+	out := make([]RuleSetStatus, len(merged))
+	for i, cs := range merged {
 		out[i] = cs.status()
 	}
 	return out
@@ -796,8 +879,24 @@ func (rm *RuleManager) StartBackground(stop <-chan struct{}, interval time.Durat
 		return
 	}
 	go func() {
+		defer recoverGoroutine("ruleManager.StartBackground")
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		defer bgCancel()
+		doneStop := make(chan struct{})
+		defer close(doneStop)
+		go func() {
+			select {
+			case <-stop:
+				bgCancel()
+			case <-doneStop:
+			}
+		}()
+
 		runUpdate := func() {
-			ctx, cancel := context.WithTimeout(context.Background(), ruleSetBatchTimeout(rm.ruleSetCount()))
+			if bgCtx.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(bgCtx, ruleSetBatchTimeout(rm.ruleSetCount()))
 			rm.UpdateAll(ctx, true)
 			cancel()
 		}
@@ -813,6 +912,7 @@ func (rm *RuleManager) StartBackground(stop <-chan struct{}, interval time.Durat
 			case <-ticker.C:
 				runUpdate()
 			case <-stop:
+				bgCancel()
 				return
 			}
 		}
@@ -896,12 +996,12 @@ func fetchRuleSetViaParent(ctx context.Context, rawURL string, timeout time.Dura
 	return fetchWithRetry(ctx, ruleSetFetchMaxAttempts, func(attemptCtx context.Context) ([]byte, error) {
 		pctx, cancel := context.WithTimeout(attemptCtx, timeout)
 		defer cancel()
-		tr := newRuleSetHTTPTransport(func(_ context.Context, network, addr string) (net.Conn, error) {
+		tr := newRuleSetHTTPTransport(func(dctx context.Context, network, addr string) (net.Conn, error) {
 			u, err := ParseRequestURI(addr)
 			if err != nil {
 				return nil, err
 			}
-			return parentProxy.connect(u)
+			return connectParentWithContext(dctx, u)
 		})
 		defer tr.CloseIdleConnections()
 		return fetchURLWithClient(pctx, &http.Client{Timeout: timeout, Transport: tr}, rawURL)

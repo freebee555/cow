@@ -816,3 +816,39 @@ func TestSocksPipePostConnectGFWRetry(t *testing.T) {
 	cliApp.Close()
 	<-relayDone
 }
+
+type halfClosePipeConn struct {
+	net.Conn
+}
+
+func (c halfClosePipeConn) CloseWrite() error {
+	// Return nil without closing peer to mimic TCP FIN (half-open): read side stays open.
+	return nil
+}
+
+func TestRelayBidirectionalHalfCloseDrainTimeout(t *testing.T) {
+	origDrain := socksHalfCloseDrainTimeout
+	defer func() { socksHalfCloseDrainTimeout = origDrain }()
+	socksHalfCloseDrainTimeout = 50 * time.Millisecond
+
+	cliApp, cliProxy := net.Pipe()
+	srvProxy, srvRemote := net.Pipe()
+	defer cliApp.Close()
+	defer srvRemote.Close()
+
+	sv := newServerConn(halfClosePipeConn{Conn: srvProxy}, "halfclose.test:443", &VisitCnt{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		relayBidirectional(halfClosePipeConn{Conn: cliProxy}, sv)
+	}()
+
+	// Client initiates close without remote ever closing its write half.
+	cliApp.Close()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("relayBidirectional leaked goroutine/socket when peer stayed half-open")
+	}
+}

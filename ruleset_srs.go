@@ -51,16 +51,37 @@ const (
 
 	srsMaxDecompressedBytes = 64 << 20
 	srsMaxCollectionLen     = 4_000_000
+	srsMaxRuleDepth         = 32
+	srsMaxTotalRules        = 200_000
+	srsMaxTotalAllocBytes   = 64 << 20
 )
 
 type srsReader struct {
-	r io.ByteReader
-	b io.Reader
+	r          io.ByteReader
+	b          io.Reader
+	totalRules int
+	allocBytes int64
 }
 
 func newSRSReader(r io.Reader) *srsReader {
 	br := bufio.NewReaderSize(r, 16*1024)
 	return &srsReader{r: br, b: br}
+}
+
+func (sr *srsReader) chargeBytes(n int64) error {
+	if n < 0 || n > srsMaxTotalAllocBytes || sr.allocBytes+n > srsMaxTotalAllocBytes {
+		return fmt.Errorf("SRS allocation budget exceeded (%d bytes)", srsMaxTotalAllocBytes)
+	}
+	sr.allocBytes += n
+	return nil
+}
+
+func (sr *srsReader) chargeRule() error {
+	sr.totalRules++
+	if sr.totalRules > srsMaxTotalRules {
+		return fmt.Errorf("SRS total rule count exceeded limit (%d)", srsMaxTotalRules)
+	}
+	return nil
 }
 
 func (sr *srsReader) ReadByte() (byte, error) {
@@ -111,6 +132,9 @@ func (sr *srsReader) ReadVarBytes(maxLen uint64) ([]byte, error) {
 	if n == 0 {
 		return nil, nil
 	}
+	if err := sr.chargeBytes(int64(n)); err != nil {
+		return nil, err
+	}
 	buf := make([]byte, n)
 	if err := sr.ReadFull(buf); err != nil {
 		return nil, err
@@ -134,6 +158,9 @@ func (sr *srsReader) ReadStringSlice() ([]string, error) {
 	if n > srsMaxCollectionLen {
 		return nil, fmt.Errorf("srs string slice too large: %d", n)
 	}
+	if err := sr.chargeBytes(int64(n) * 16); err != nil {
+		return nil, err
+	}
 	out := make([]string, n)
 	for i := uint64(0); i < n; i++ {
 		s, err := sr.ReadVarString()
@@ -153,6 +180,9 @@ func (sr *srsReader) ReadUint16Slice() ([]uint16, error) {
 	if n > srsMaxCollectionLen {
 		return nil, fmt.Errorf("srs uint16 slice too large: %d", n)
 	}
+	if err := sr.chargeBytes(int64(n) * 2); err != nil {
+		return nil, err
+	}
 	out := make([]uint16, n)
 	for i := uint64(0); i < n; i++ {
 		v, err := sr.ReadUint16BE()
@@ -171,6 +201,9 @@ func (sr *srsReader) ReadUint64Slice() ([]uint64, error) {
 	}
 	if n > srsMaxCollectionLen {
 		return nil, fmt.Errorf("srs uint64 slice too large: %d", n)
+	}
+	if err := sr.chargeBytes(int64(n) * 8); err != nil {
+		return nil, err
 	}
 	out := make([]uint64, n)
 	for i := uint64(0); i < n; i++ {
@@ -240,6 +273,9 @@ func readSRSDomainMatcher(sr *srsReader) (*srsDomainMatcher, error) {
 	}
 	labels, err := sr.ReadVarBytes(srsMaxCollectionLen * 4)
 	if err != nil {
+		return nil, err
+	}
+	if err := sr.chargeBytes(int64(len(labels)+1) * 4); err != nil {
 		return nil, err
 	}
 	return &srsDomainMatcher{
@@ -711,6 +747,9 @@ func readSRSIPSet(sr *srsReader) ([]ipAddrRange, error) {
 	if count > srsMaxCollectionLen {
 		return nil, fmt.Errorf("SRS IPSet range count too large: %d", count)
 	}
+	if err := sr.chargeBytes(int64(count) * 48); err != nil {
+		return nil, err
+	}
 	out := make([]ipAddrRange, 0, count)
 	for i := uint64(0); i < count; i++ {
 		fromBytes, err := sr.ReadVarBytes(16)
@@ -784,7 +823,7 @@ func parseSRSRuleSet(data []byte) ([]compiledRule, error) {
 	}
 	rules := make([]compiledRule, 0, ruleCount)
 	for i := uint64(0); i < ruleCount; i++ {
-		rule, err := readSRSRule(sr)
+		rule, err := readSRSRule(sr, 0)
 		if err != nil {
 			return nil, fmt.Errorf("read SRS rule #%d: %w", i, err)
 		}
@@ -793,7 +832,13 @@ func parseSRSRuleSet(data []byte) ([]compiledRule, error) {
 	return rules, nil
 }
 
-func readSRSRule(sr *srsReader) (compiledRule, error) {
+func readSRSRule(sr *srsReader, depth int) (compiledRule, error) {
+	if depth > srsMaxRuleDepth {
+		return compiledRule{}, fmt.Errorf("SRS logical rule nesting depth exceeds limit (%d)", srsMaxRuleDepth)
+	}
+	if err := sr.chargeRule(); err != nil {
+		return compiledRule{}, err
+	}
 	ruleType, err := sr.ReadByte()
 	if err != nil {
 		return compiledRule{}, err
@@ -818,7 +863,7 @@ func readSRSRule(sr *srsReader) (compiledRule, error) {
 		}
 		subs := make([]compiledRule, 0, cnt)
 		for i := uint64(0); i < cnt; i++ {
-			sub, err := readSRSRule(sr)
+			sub, err := readSRSRule(sr, depth+1)
 			if err != nil {
 				return compiledRule{}, err
 			}

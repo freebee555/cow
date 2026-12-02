@@ -5,7 +5,6 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 type httpProxy struct {
@@ -59,19 +58,20 @@ func (hp *httpProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 	}()
 	info.Printf("COW %s listen http %s, PAC url %s\n", version, hp.addr, hp.pacURL())
 
+	var acceptBackoff acceptErrorBackoff
 	for {
 		conn, err := ln.Accept()
 		if err != nil && !exit.Load() {
-			errl.Printf("http proxy(%s) accept %v\n", ln.Addr(), err)
-			if isErrTooManyOpenFd(err) {
-				connPool.CloseAll()
-			}
-			time.Sleep(time.Millisecond)
+			acceptBackoff.onError("http", ln.Addr().String(), err)
 			continue
 		}
+		acceptBackoff.reset()
 		if exit.Load() {
 			debug.Println("exiting the http listener")
 			break
+		}
+		if !prepareAcceptedClientConn(conn, "http") {
+			continue
 		}
 		c := newClientConn(conn, hp)
 		go c.serve()

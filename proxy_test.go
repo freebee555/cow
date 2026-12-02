@@ -195,7 +195,11 @@ func TestPACXSSQuoting(t *testing.T) {
 		Conn:  srv,
 		proxy: newHttpProxy("127.0.0.1:7777", "127.0.0.1:7777"),
 	}
-	pacBytes := string(genPAC(cc))
+	pacRaw, err := genPAC(cc)
+	if err != nil {
+		t.Fatalf("genPAC failed: %v", err)
+	}
+	pacBytes := string(pacRaw)
 	if strings.Contains(pacBytes, `"evil.com";alert(1);//"`) {
 		t.Fatalf("PAC output did not escape domain string: %s", pacBytes)
 	}

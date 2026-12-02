@@ -145,6 +145,7 @@ onErr:
 }
 
 func runEstimateTimeout() {
+	defer recoverGoroutine("runEstimateTimeout")
 	setReadTimeout(config.ReadTimeout)
 	setDialTimeout(config.DialTimeout)
 

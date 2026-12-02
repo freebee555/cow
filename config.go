@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	version               = "1.1"
+	version               = "1.1.2"
 	defaultListenAddr     = "127.0.0.1:7777"
 	defaultEstimateTarget = "connect.rom.miui.com/generate_204"
 	defaultRaceDelay      = 500 * time.Millisecond
@@ -306,10 +306,21 @@ func parseSocks5Parent(val string) *socksParent {
 	return newSocksParent(addr)
 }
 
+func redactProxyURL(raw string) string {
+	at := strings.LastIndex(raw, "@")
+	if at == -1 {
+		return raw
+	}
+	if scheme := strings.Index(raw, "://"); scheme != -1 && scheme+3 <= at {
+		return raw[:scheme+3] + "***@" + raw[at+1:]
+	}
+	return "***@" + raw[at+1:]
+}
+
 func parseSocks5ProxyURL(val string) *socksParent {
 	arr := strings.Split(val, "://")
 	if len(arr) != 2 || arr[0] == "" {
-		Fatal("proxy has no protocol specified:", val)
+		Fatal("proxy has no protocol specified:", redactProxyURL(val))
 	}
 	if strings.ToLower(arr[0]) != "socks5" {
 		Fatalf("no such protocol %q\n", arr[0])
@@ -415,7 +426,7 @@ func (p configParser) ParseProxy(val string) {
 
 	arr := strings.Split(val, "://")
 	if len(arr) != 2 || arr[0] == "" {
-		Fatal("proxy has no protocol specified:", val)
+		Fatal("proxy has no protocol specified:", redactProxyURL(val))
 	}
 	protocol := arr[0]
 

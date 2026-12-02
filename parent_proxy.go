@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -489,62 +490,207 @@ func (sp *socksParent) genConfig() string {
 	return fmt.Sprintf("proxy = socks5://%s", sp.server)
 }
 
-func (sp *socksParent) connect(url *URL) (net.Conn, error) {
+var (
+	socksParentDialer        func(network, address string, timeout time.Duration) (net.Conn, error)
+	socksParentEOFRetryDelay = 50 * time.Millisecond
+)
+
+func isTransientHandshakeEOF(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func (sp *socksParent) dialAndHandshakeContext(ctx context.Context, targetLabel string, fn func(c net.Conn, logErr bool) error) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dialTO := getDialTimeout()
 	if dialTO < defaultDialTimeout {
 		dialTO = defaultDialTimeout
 	}
-	c, err := net.DialTimeout("tcp", sp.server, dialTO)
-	if err != nil {
-		errl.Printf("can't connect to socks parent %s for %s: %v\n",
-			sp.server, url.HostPort, err)
-		return nil, err
-	}
-
 	readTO := getReadTimeout()
 	if readTO < defaultReadTimeout {
 		readTO = defaultReadTimeout
 	}
-	if err := c.SetDeadline(time.Now().Add(readTO)); err != nil {
-		c.Close()
-		return nil, err
-	}
 
-	if err := socksParentHandshake(c, sp, url); err != nil {
-		c.Close()
-		return nil, err
-	}
+	const maxHandshakeAttempts = 2
+	var lastErr error
+	for attempt := 0; attempt < maxHandshakeAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var c net.Conn
+		var err error
+		if socksParentDialer != nil {
+			c, err = socksParentDialer("tcp", sp.server, dialTO)
+		} else {
+			c, err = (&net.Dialer{Timeout: dialTO}).DialContext(ctx, "tcp", sp.server)
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				errl.Printf("can't connect to socks parent %s for %s: %v\n",
+					socksParentLabel(sp), targetLabel, err)
+			}
+			return nil, err
+		}
 
-	if err := c.SetDeadline(zeroTime); err != nil {
+		if err := c.SetDeadline(time.Now().Add(readTO)); err != nil {
+			c.Close()
+			return nil, err
+		}
+
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = c.Close()
+		})
+		logErr := attempt == maxHandshakeAttempts-1
+		err = fn(c, logErr)
+		stopCancel()
+		if err == nil {
+			if ctx.Err() != nil {
+				c.Close()
+				return nil, ctx.Err()
+			}
+			if err := c.SetDeadline(zeroTime); err != nil {
+				c.Close()
+				return nil, err
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetKeepAlive(true)
+				_ = tc.SetKeepAlivePeriod(30 * time.Second)
+			}
+			return c, nil
+		}
 		c.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lastErr = err
+
+		if attempt+1 < maxHandshakeAttempts && isTransientHandshakeEOF(err) {
+			if socksParentEOFRetryDelay > 0 {
+				timer := time.NewTimer(socksParentEOFRetryDelay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+			}
+			continue
+		}
 		return nil, err
 	}
-	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	return nil, lastErr
+}
+
+func (sp *socksParent) connectContext(ctx context.Context, url *URL) (net.Conn, error) {
+	c, err := sp.dialAndHandshakeContext(ctx, url.HostPort, func(conn net.Conn, logErr bool) error {
+		return socksParentHandshakeWithLog(conn, sp, url, logErr)
+	})
+	if err != nil {
+		return nil, err
 	}
-	debug.Println("connected to:", url.HostPort, "via socks server:", sp.server)
+	debug.Println("connected to:", url.HostPort, "via socks server:", socksParentLabel(sp))
 	return socksConn{c, sp}, nil
 }
 
-func socksParentNegotiate(c net.Conn, sp *socksParent) error {
+func (sp *socksParent) connect(url *URL) (net.Conn, error) {
+	return sp.connectContext(context.Background(), url)
+}
+
+func connectParentWithContext(ctx context.Context, url *URL) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	bp, ok := parentProxy.(*backupParentPool)
+	if !ok {
+		return parentProxy.connect(url)
+	}
+	nproxy := len(bp.parent)
+	if nproxy == 0 {
+		return nil, errors.New("no parent proxy")
+	}
+	start := int(bp.preferred.Load())
+	if start < 0 || start >= nproxy {
+		start = 0
+	}
+
+	const baseFailCnt = 9
+	var skipped []int
+	var lastErr error
+	dialOne := func(p *ParentWithFail) (net.Conn, error) {
+		var conn net.Conn
+		var err error
+		if sp, ok := p.ParentProxy.(*socksParent); ok {
+			conn, err = sp.connectContext(ctx, url)
+		} else {
+			conn, err = p.ParentProxy.connect(url)
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				p.recordFailure()
+			}
+			return nil, err
+		}
+		p.fail.Store(0)
+		return conn, nil
+	}
+
+	for i := 0; i < nproxy; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		proxyId := (start + i) % nproxy
+		parent := &bp.parent[proxyId]
+		failCnt := int(parent.fail.Load())
+		if failCnt > 0 && rand.Intn(failCnt+baseFailCnt) != 0 {
+			skipped = append(skipped, proxyId)
+			continue
+		}
+		conn, err := dialOne(parent)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	for _, skippedId := range skipped {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := dialOne(&bp.parent[skippedId])
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func socksParentNegotiate(c net.Conn, sp *socksParent, targetLabel string, logErr bool) error {
+	label := socksParentLabel(sp)
 	methodMsg := socksMsgVerMethodNoAuth
 	if sp.user != "" {
 		methodMsg = socksMsgVerMethodUserPass
 	}
 	if _, err := c.Write(methodMsg); err != nil {
-		errl.Printf("sending ver/method selection msg %v\n", err)
-		return err
+		errl.Printf("socks parent %s (%s) sending ver/method selection msg %v\n", label, targetLabel, err)
+		return fmt.Errorf("socks parent %s (%s) send ver/method selection: %w", label, targetLabel, err)
 	}
 
 	var repBuf [2]byte
 	if _, err := io.ReadFull(c, repBuf[:]); err != nil {
-		errl.Printf("read ver/method selection error %v\n", err)
-		return err
+		if logErr || !isTransientHandshakeEOF(err) {
+			errl.Printf("socks parent %s (%s) read ver/method selection error %v\n", label, targetLabel, err)
+		} else {
+			debug.Printf("socks parent %s (%s) transient read ver/method selection error %v (retrying)\n", label, targetLabel, err)
+		}
+		return fmt.Errorf("socks parent %s (%s) read ver/method selection: %w", label, targetLabel, err)
 	}
 	if repBuf[0] != 5 {
-		errl.Printf("socks ver/method selection reply error ver %d method %d\n",
-			repBuf[0], repBuf[1])
+		errl.Printf("socks parent %s (%s) ver/method selection reply error ver %d method %d\n",
+			label, targetLabel, repBuf[0], repBuf[1])
 		return socksProtocolErr
 	}
 	switch repBuf[1] {
@@ -557,8 +703,8 @@ func socksParentNegotiate(c net.Conn, sp *socksParent) error {
 		}
 		return socksParentAuth(c, sp.user, sp.passwd)
 	default:
-		errl.Printf("socks ver/method selection reply error ver %d method %d\n",
-			repBuf[0], repBuf[1])
+		errl.Printf("socks parent %s (%s) ver/method selection reply error ver %d method %d\n",
+			label, targetLabel, repBuf[0], repBuf[1])
 		return socksProtocolErr
 	}
 }
@@ -622,7 +768,11 @@ func readSocksReplyAddr(c net.Conn, targetLabel string) (string, uint16, error) 
 }
 
 func socksParentHandshake(c net.Conn, sp *socksParent, url *URL) error {
-	if err := socksParentNegotiate(c, sp); err != nil {
+	return socksParentHandshakeWithLog(c, sp, url, true)
+}
+
+func socksParentHandshakeWithLog(c net.Conn, sp *socksParent, url *URL, logErr bool) error {
+	if err := socksParentNegotiate(c, sp, url.HostPort, logErr); err != nil {
 		return err
 	}
 
@@ -659,7 +809,11 @@ func (a *socksUDPAssoc) Close() error {
 }
 
 func socksParentUDPAssociateHandshake(c net.Conn, sp *socksParent) (string, uint16, error) {
-	if err := socksParentNegotiate(c, sp); err != nil {
+	return socksParentUDPAssociateHandshakeWithLog(c, sp, true)
+}
+
+func socksParentUDPAssociateHandshakeWithLog(c net.Conn, sp *socksParent, logErr bool) (string, uint16, error) {
+	if err := socksParentNegotiate(c, sp, "udp-associate", logErr); err != nil {
 		return "", 0, err
 	}
 	// CMD=0x03 (UDP ASSOCIATE) with 0.0.0.0:0
@@ -682,36 +836,15 @@ func socksParentUDPAssociateHandshake(c net.Conn, sp *socksParent) (string, uint
 }
 
 func (sp *socksParent) associateUDP() (*socksUDPAssoc, error) {
-	dialTO := getDialTimeout()
-	if dialTO < defaultDialTimeout {
-		dialTO = defaultDialTimeout
-	}
-	c, err := net.DialTimeout("tcp", sp.server, dialTO)
+	var relayHost string
+	var relayPort uint16
+	c, err := sp.dialAndHandshakeContext(context.Background(), "udp-associate", func(conn net.Conn, logErr bool) error {
+		var herr error
+		relayHost, relayPort, herr = socksParentUDPAssociateHandshakeWithLog(conn, sp, logErr)
+		return herr
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	readTO := getReadTimeout()
-	if readTO < defaultReadTimeout {
-		readTO = defaultReadTimeout
-	}
-	if err := c.SetDeadline(time.Now().Add(readTO)); err != nil {
-		c.Close()
-		return nil, err
-	}
-
-	relayHost, relayPort, err := socksParentUDPAssociateHandshake(c, sp)
-	if err != nil {
-		c.Close()
-		return nil, err
-	}
-	if err := c.SetDeadline(zeroTime); err != nil {
-		c.Close()
-		return nil, err
-	}
-	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
 	relayAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(relayHost, strconv.Itoa(int(relayPort))))
@@ -719,7 +852,7 @@ func (sp *socksParent) associateUDP() (*socksUDPAssoc, error) {
 		c.Close()
 		return nil, err
 	}
-	debug.Printf("socks5 udp associate via %s -> relay %s\n", sp.server, relayAddr)
+	debug.Printf("socks5 udp associate via %s -> relay %s\n", socksParentLabel(sp), relayAddr)
 	return &socksUDPAssoc{
 		ctrlConn:  c,
 		relayAddr: relayAddr,

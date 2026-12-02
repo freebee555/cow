@@ -30,6 +30,7 @@ func reloadRules() {
 	siteStat.ReloadUserLists()
 	ruleManager.ReloadLocal()
 	updateDirectList()
+	connPool.CloseAll()
 	info.Println("reloaded direct/blocked domain rules")
 }
 
@@ -42,6 +43,7 @@ func resetNetworkState() {
 
 // watchRuleFiles polls direct/blocked files and hot-reloads rules on change.
 func watchRuleFiles(stop <-chan struct{}) {
+	defer recoverGoroutine("watchRuleFiles")
 	directStamp := statFileStamp(config.DirectFile)
 	blockedStamp := statFileStamp(config.BlockedFile)
 

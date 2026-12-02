@@ -63,19 +63,23 @@ func (cp *ConnPool) Get(hostPort string, asDirect bool) (sv *serverConn) {
 }
 
 func (cp *ConnPool) Put(sv *serverConn) {
+	key := sv.poolKey
+	if key == "" {
+		key = sv.hostPort
+	}
 	cp.Lock()
-	ch := cp.idleConn[sv.hostPort]
+	ch := cp.idleConn[key]
 	if ch == nil {
-		debug.Printf("connPool %s: new channel\n", sv.hostPort)
+		debug.Printf("connPool %s: new channel\n", key)
 		ch = make(chan *serverConn, maxServerConnCnt)
 		ch <- sv
-		cp.idleConn[sv.hostPort] = ch
+		cp.idleConn[key] = ch
 		cp.Unlock()
-		go cp.closeStaleServerConn(ch, sv.hostPort)
+		go cp.closeStaleServerConn(ch, key)
 		return
 	}
 	cp.Unlock()
-	putConnToChan(sv, ch, sv.hostPort)
+	putConnToChan(sv, ch, key)
 }
 
 type chanInPool struct {

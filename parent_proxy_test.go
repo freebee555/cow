@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -179,4 +181,93 @@ func TestParentWithFailConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestSocksParentConnectRetriesTransientEOF(t *testing.T) {
+	origDialer := socksParentDialer
+	origDelay := socksParentEOFRetryDelay
+	defer func() {
+		socksParentDialer = origDialer
+		socksParentEOFRetryDelay = origDelay
+	}()
+	socksParentEOFRetryDelay = 5 * time.Millisecond
+
+	targetURL, _ := ParseRequestURI("example.com:443")
+
+	t.Run("recovers when second attempt succeeds on same proxy", func(t *testing.T) {
+		var attempts atomic.Int32
+		socksParentDialer = func(network, addr string, timeout time.Duration) (net.Conn, error) {
+			n := attempts.Add(1)
+			cli, srv := net.Pipe()
+			go func() {
+				defer srv.Close()
+				var greet [3]byte
+				if _, err := io.ReadFull(srv, greet[:]); err != nil {
+					return
+				}
+				if n == 1 {
+					// Simulate upstream dropping idle/overloaded handshake with immediate EOF
+					return
+				}
+				_, _ = srv.Write([]byte{0x05, 0x00})
+				hdr := make([]byte, 4)
+				if _, err := io.ReadFull(srv, hdr); err != nil {
+					return
+				}
+				var dlen [1]byte
+				if _, err := io.ReadFull(srv, dlen[:]); err != nil {
+					return
+				}
+				rest := make([]byte, int(dlen[0])+2)
+				if _, err := io.ReadFull(srv, rest); err != nil {
+					return
+				}
+				_, _ = srv.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				_, _ = srv.Write([]byte("OK"))
+			}()
+			return cli, nil
+		}
+
+		sp := newSocksParent("10.0.0.2:1081")
+		sp.name = "proxy1"
+		conn, err := sp.connect(targetURL)
+		if err != nil {
+			t.Fatalf("expected second attempt to succeed, got err: %v", err)
+		}
+		defer conn.Close()
+		var buf [2]byte
+		if _, err := io.ReadFull(conn, buf[:]); err != nil || string(buf[:]) != "OK" {
+			t.Fatalf("read after handshake retry: got %q err=%v", string(buf[:]), err)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("expected 2 attempts on same proxy, got %d", attempts.Load())
+		}
+	})
+
+	t.Run("fails cleanly with proxy context if EOF persists", func(t *testing.T) {
+		var attempts atomic.Int32
+		socksParentDialer = func(network, addr string, timeout time.Duration) (net.Conn, error) {
+			attempts.Add(1)
+			cli, srv := net.Pipe()
+			go func() {
+				var greet [3]byte
+				_, _ = io.ReadFull(srv, greet[:])
+				srv.Close()
+			}()
+			return cli, nil
+		}
+
+		sp := newSocksParent("10.0.0.2:1081")
+		sp.name = "proxy1"
+		_, err := sp.connect(targetURL)
+		if err == nil {
+			t.Fatal("expected error when EOF persists")
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+		}
+		if !strings.Contains(err.Error(), "proxy1 (10.0.0.2:1081)") || !strings.Contains(err.Error(), "example.com:443") {
+			t.Fatalf("expected error to include proxy label and target, got: %v", err)
+		}
+	})
 }

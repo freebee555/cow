@@ -106,6 +106,23 @@ func (vc *VisitCnt) shouldNotSave() bool {
 	return vc.isUserSpecifiedLocked() || vc.isStaleLocked() || (vc.Blocked == 0 && vc.Direct == 0)
 }
 
+const emptySiteEntryTTL = 10 * time.Minute
+
+var maxDynamicSiteStatEntries = 50000
+
+// shouldEvictFromMemLocked reports whether an entry can be reclaimed from memory;
+// caller must hold vc.mu.RLock().
+func (vc *VisitCnt) shouldEvictFromMemLocked(now time.Time) bool {
+	if vc.isUserSpecifiedLocked() || vc.asTempBlockedLocked() {
+		return false
+	}
+	recent := time.Time(vc.Recent)
+	if now.Sub(recent) > siteStaleThreshold {
+		return true
+	}
+	return vc.Blocked == 0 && vc.Direct == 0 && now.Sub(recent) > emptySiteEntryTTL
+}
+
 func (vc *VisitCnt) snapshot() *VisitCnt {
 	vc.mu.RLock()
 	defer vc.mu.RUnlock()
@@ -333,10 +350,14 @@ func (ss *SiteStat) store(statPath string) (err error) {
 	}
 	ss.vcLock.Unlock()
 
+	if !keepStale {
+		ss.pruneMemory(now)
+	}
+
 	b, err := json.MarshalIndent(savedSS, "", "\t")
 	if err != nil {
 		errl.Println("Error marshalling site stat:", err)
-		panic("internal error: error marshalling site")
+		return err
 	}
 
 	// Store stat into temp file first and then rename.
@@ -480,9 +501,77 @@ func (ss *SiteStat) GetDirectList() []string {
 	return lst
 }
 
+func (ss *SiteStat) pruneMemory(now time.Time) {
+	type dynamicEntry struct {
+		site   string
+		recent time.Time
+	}
+	removed := false
+
+	ss.vcLock.Lock()
+	var dynamic []dynamicEntry
+	for site, vc := range ss.Vcnt {
+		vc.mu.RLock()
+		evict := vc.shouldEvictFromMemLocked(now)
+		isUser := vc.isUserSpecifiedLocked()
+		tempBlocked := vc.asTempBlockedLocked()
+		recent := time.Time(vc.Recent)
+		vc.mu.RUnlock()
+
+		if evict {
+			delete(ss.Vcnt, site)
+			removed = true
+			continue
+		}
+		if !isUser && !tempBlocked {
+			dynamic = append(dynamic, dynamicEntry{site: site, recent: recent})
+		}
+	}
+	limit := maxDynamicSiteStatEntries
+	if limit > 0 && len(dynamic) > limit {
+		sort.Slice(dynamic, func(i, j int) bool {
+			return dynamic[i].recent.Before(dynamic[j].recent)
+		})
+		excess := len(dynamic) - limit
+		for i := 0; i < excess; i++ {
+			delete(ss.Vcnt, dynamic[i].site)
+			removed = true
+		}
+	}
+	if removed {
+		ss.hbhLock.Lock()
+		ss.hasBlockedHost = make(map[string]bool)
+		for host, vc := range ss.Vcnt {
+			if vc.OnceBlocked() {
+				ss.hasBlockedHost[host2Domain(host)] = true
+			}
+		}
+		ss.hbhLock.Unlock()
+	}
+	ss.vcLock.Unlock()
+}
+
+func readUserSiteLists() ([]string, []string, error) {
+	directList, err := loadSiteList(config.DirectFile)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	blockedList, err := loadSiteList(config.BlockedFile)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	return directList, blockedList, nil
+}
+
 // ReloadUserLists reloads builtin and user direct/blocked lists while
 // preserving dynamically learned visit counts for non-user sites.
 func (ss *SiteStat) ReloadUserLists() {
+	directList, blockedList, err := readUserSiteLists()
+	if err != nil {
+		errl.Printf("aborting ReloadUserLists, preserving existing manual rules: %v\n", err)
+		return
+	}
+
 	ss.vcLock.Lock()
 	for site, vc := range ss.Vcnt {
 		if vc.userSpecified() {
@@ -490,7 +579,8 @@ func (ss *SiteStat) ReloadUserLists() {
 		}
 	}
 	ss.loadBuiltinList()
-	ss.loadUserList()
+	ss.loadList(directList, userCnt, 0)
+	ss.loadList(blockedList, 0, userCnt)
 	ss.vcLock.Unlock()
 
 	ss.filterSites()
@@ -523,6 +613,7 @@ func initSiteStat() {
 	// Dump site stat while running, so we don't always need to close cow to
 	// get updated stat.
 	go func() {
+		defer recoverGoroutine("initSiteStat")
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -732,7 +823,7 @@ func readFileLines(fpath string) ([]string, bool, error) {
 	return strings.Split(raw, "\n"), true, nil
 }
 
-func writeLinesAtomic(fpath string, lines []string) error {
+func writeFileBytesAtomic(fpath string, data []byte) error {
 	if fpath == "" {
 		return nil
 	}
@@ -740,17 +831,12 @@ func writeLinesAtomic(fpath string, lines []string) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	var b strings.Builder
-	for _, line := range lines {
-		b.WriteString(line)
-		b.WriteString(newLine)
-	}
 	f, err := os.CreateTemp(dir, ".cowrule-*")
 	if err != nil {
 		return err
 	}
 	tmpName := f.Name()
-	if _, err := f.WriteString(b.String()); err != nil {
+	if _, err := f.Write(data); err != nil {
 		f.Close()
 		os.Remove(tmpName)
 		return err
@@ -759,13 +845,38 @@ func writeLinesAtomic(fpath string, lines []string) error {
 		os.Remove(tmpName)
 		return err
 	}
-	os.Remove(fpath + ".bak")
-	_ = os.Rename(fpath, fpath+".bak")
+	hadOrig := false
+	if _, err := os.Stat(fpath); err == nil {
+		hadOrig = true
+	}
+	bakPath := fpath + ".bak"
+	os.Remove(bakPath)
+	if hadOrig {
+		if err := os.Rename(fpath, bakPath); err != nil {
+			os.Remove(tmpName)
+			return err
+		}
+	}
 	if err := os.Rename(tmpName, fpath); err != nil {
 		os.Remove(tmpName)
+		if hadOrig {
+			_ = os.Rename(bakPath, fpath)
+		}
 		return err
 	}
 	return nil
+}
+
+func writeLinesAtomic(fpath string, lines []string) error {
+	if fpath == "" {
+		return nil
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		b.WriteString(line)
+		b.WriteString(newLine)
+	}
+	return writeFileBytesAtomic(fpath, []byte(b.String()))
 }
 
 func updateRuleFile(fpath, site string, add bool) error {
@@ -811,10 +922,28 @@ func SetSiteRule(rawSite, action string) (string, error) {
 	ruleFileMu.Lock()
 	defer ruleFileMu.Unlock()
 
+	var directOrig []byte
+	var directExisted bool
+	if config.DirectFile != "" {
+		if data, rerr := os.ReadFile(config.DirectFile); rerr == nil {
+			directOrig = data
+			directExisted = true
+		} else if !os.IsNotExist(rerr) {
+			return "", rerr
+		}
+	}
+
 	if err := updateRuleFile(config.DirectFile, site, action == "direct"); err != nil {
 		return "", err
 	}
 	if err := updateRuleFile(config.BlockedFile, site, action == "blocked"); err != nil {
+		if config.DirectFile != "" {
+			if directExisted {
+				_ = writeFileBytesAtomic(config.DirectFile, directOrig)
+			} else {
+				_ = os.Remove(config.DirectFile)
+			}
+		}
 		return "", err
 	}
 

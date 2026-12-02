@@ -44,19 +44,20 @@ func (sp *socksProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 	}()
 	info.Printf("COW %s listen socks5 %s\n", version, sp.addr)
 
+	var acceptBackoff acceptErrorBackoff
 	for {
 		conn, err := ln.Accept()
 		if err != nil && !exit.Load() {
-			errl.Printf("socks5 proxy(%s) accept %v\n", ln.Addr(), err)
-			if isErrTooManyOpenFd(err) {
-				connPool.CloseAll()
-			}
-			time.Sleep(time.Millisecond)
+			acceptBackoff.onError("socks5", ln.Addr().String(), err)
 			continue
 		}
+		acceptBackoff.reset()
 		if exit.Load() {
 			debug.Println("exiting the socks5 listener")
 			break
+		}
+		if !prepareAcceptedClientConn(conn, "socks5") {
+			continue
 		}
 		go handleSocksConnection(conn)
 	}
@@ -66,6 +67,7 @@ func (sp *socksProxy) Serve(wg *sync.WaitGroup, quit <-chan struct{}) {
 // enforces auth & allowed ports, routes the target through COW's decision engine,
 // and relays data bidirectionally with post-connect GFW detection and retry.
 func handleSocksConnection(clientConn net.Conn) {
+	defer recoverGoroutine("socks5 handleSocksConnection")
 	total := incCliCnt()
 	if debug {
 		debug.Printf("socks5(%s) client connected, total %d clients\n",
@@ -289,6 +291,18 @@ func closeWrite(c net.Conn) bool {
 	return false
 }
 
+var socksHalfCloseDrainTimeout = 5 * time.Second
+
+func halfCloseOrClose(conn net.Conn, copyErr error) {
+	if copyErr == nil && closeWrite(conn) {
+		if socksHalfCloseDrainTimeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(socksHalfCloseDrainTimeout))
+		}
+		return
+	}
+	conn.Close()
+}
+
 // relaySocksWithRetry mirrors HTTP CONNECT's post-dial GFW detection and
 // buffered ClientHello replay for direct connections when parent proxies exist.
 func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *serverConn) {
@@ -311,11 +325,11 @@ func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *
 	srvErr := copySocksServer2Client(sv, clientConn, url)
 	if isErrRetry(srvErr) {
 		srvStopped.Store(true)
-		// Wake up blocked clientConn.Read immediately instead of 1s polling.
+		// Close sv first so any blocked sv.Write() unblocks, and wake up clientConn.Read.
+		sv.Close()
 		_ = clientConn.SetReadDeadline(time.Unix(1, 0))
 		<-done
 		_ = clientConn.SetReadDeadline(zeroTime)
-		sv.Close()
 
 		if !partial && !parentProxy.empty() && canReplayTunnelBytes(retryBuf.Bytes()) {
 			if newSrvConn, err := routeConnectWithMeta(url, siteInfo, "SOCKS5-RETRY", remoteHost(clientConn.RemoteAddr())); err == nil {
@@ -337,10 +351,17 @@ func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *
 		return
 	}
 
-	// Normal end or non-retryable error: half-close client write side, or close
-	// clientConn if half-close isn't supported / error occurred so cli->srv exits.
-	if srvErr != io.EOF || !closeWrite(clientConn) {
+	// Normal end or non-retryable error: half-close client write side (bounded by
+	// socksHalfCloseDrainTimeout on both clientConn read and sv write so a stalled peer
+	// cannot leak sv forever), or close both sides immediately.
+	if srvErr == io.EOF {
+		halfCloseOrClose(clientConn, nil)
+		if socksHalfCloseDrainTimeout > 0 {
+			_ = sv.Conn.SetWriteDeadline(time.Now().Add(socksHalfCloseDrainTimeout))
+		}
+	} else {
 		clientConn.Close()
+		sv.Close()
 	}
 	<-done
 	sv.Close()
@@ -351,10 +372,62 @@ func copySocksClient2Server(clientConn net.Conn, sv *serverConn, url *URL, srvSt
 	defer connectBufPool.Put(buf)
 
 	const maxSocksRetryBuf = 2 * httpBufSize
+	var sniffer tlsPrefixSniffer
 	cliSentAny := false
 
 	for {
 		n, err := clientConn.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if sv.maybeFake() {
+				if confirmedTLS, decidedNonTLS := sniffer.Feed(chunk); confirmedTLS {
+					sv.clientSentTLS.Store(true)
+				} else if decidedNonTLS {
+					// Never buffer or replay arbitrary non-TLS application bytes.
+					*partial = true
+					retryBuf.Reset()
+				}
+			}
+
+			if !cliSentAny {
+				cliSentAny = true
+			} else if config.DetectSSLErr && sv.getState() == svSendRecvResponse &&
+				sv.isDirect() && !sv.siteInfo.AlwaysDirect() && !parentProxy.empty() &&
+				sv.clientSentTLS.Load() && !sv.tlsCertChecked.Load() {
+				if chunk[0] == 0x17 {
+					sv.tlsCertChecked.Store(true)
+				} else if detected, desc := detectTLSClientCertAlert(chunk); detected {
+					sv.tlsCertChecked.Store(true)
+					siteStat.TempBlocked(url)
+					reason := fmt.Sprintf("tls-client-cert-alert-%d", desc)
+					routeEvents.Record(RouteEvent{
+						Protocol: "SOCKS5",
+						Host:     url.Host,
+						HostPort: url.HostPort,
+						Domain:   url.Domain,
+						Client:   remoteHost(clientConn.RemoteAddr()),
+						Action:   "temp-blocked",
+						Reason:   reason,
+						Upstream: "direct",
+					})
+					debug.Printf("socks cli->srv client TLS cert alert (%d) on %s, marked TempBlocked\n", desc, url.HostPort)
+				}
+			}
+
+			if sv.maybeFake() && !*partial {
+				if retryBuf.Len()+n <= maxSocksRetryBuf {
+					retryBuf.Write(chunk)
+				} else {
+					*partial = true
+					retryBuf.Reset()
+				}
+			}
+
+			if _, werr := sv.Write(chunk); werr != nil {
+				return
+			}
+		}
+
 		if err != nil {
 			if isErrTimeout(err) && srvStopped.Load() {
 				return
@@ -362,53 +435,6 @@ func copySocksClient2Server(clientConn net.Conn, sv *serverConn, url *URL, srvSt
 			if err == io.EOF {
 				closeWrite(sv.Conn)
 			}
-			return
-		}
-
-		if !cliSentAny {
-			cliSentAny = true
-			if sv.maybeFake() {
-				if isTLSClientHello(buf[:n]) {
-					sv.clientSentTLS.Store(true)
-				} else {
-					// Never buffer or replay arbitrary non-TLS application bytes.
-					*partial = true
-					retryBuf.Reset()
-				}
-			}
-		} else if config.DetectSSLErr && sv.getState() == svSendRecvResponse &&
-			sv.isDirect() && !sv.siteInfo.AlwaysDirect() && !parentProxy.empty() &&
-			sv.clientSentTLS.Load() && !sv.tlsCertChecked.Load() {
-			if buf[0] == 0x17 {
-				sv.tlsCertChecked.Store(true)
-			} else if detected, desc := detectTLSClientCertAlert(buf[:n]); detected {
-				sv.tlsCertChecked.Store(true)
-				siteStat.TempBlocked(url)
-				reason := fmt.Sprintf("tls-client-cert-alert-%d", desc)
-				routeEvents.Record(RouteEvent{
-					Protocol: "SOCKS5",
-					Host:     url.Host,
-					HostPort: url.HostPort,
-					Domain:   url.Domain,
-					Client:   remoteHost(clientConn.RemoteAddr()),
-					Action:   "retry-proxy",
-					Reason:   reason,
-					Upstream: "direct",
-				})
-				debug.Printf("socks cli->srv client TLS cert alert (%d) on %s, marked TempBlocked\n", desc, url.HostPort)
-			}
-		}
-
-		if sv.maybeFake() && !*partial {
-			if retryBuf.Len()+n <= maxSocksRetryBuf {
-				retryBuf.Write(buf[:n])
-			} else {
-				*partial = true
-				retryBuf.Reset()
-			}
-		}
-
-		if _, err := sv.Write(buf[:n]); err != nil {
 			return
 		}
 	}
@@ -430,6 +456,33 @@ func copySocksServer2Client(sv *serverConn, clientConn net.Conn, url *URL) error
 		}
 
 		n, err := sv.Read(buf)
+		if n > 0 {
+			if total == 0 && sv.maybeFake() && config.DetectSSLErr && sv.clientSentTLS.Load() && !parentProxy.empty() {
+				if hijacked, reason := detectTLSHijackServerReply(buf[:n]); hijacked {
+					siteStat.TempBlocked(url)
+					routeEvents.Record(RouteEvent{
+						Protocol: "SOCKS5",
+						Host:     url.Host,
+						HostPort: url.HostPort,
+						Domain:   url.Domain,
+						Client:   remoteHost(clientConn.RemoteAddr()),
+						Action:   "retry-proxy",
+						Reason:   reason,
+						Upstream: "direct",
+					})
+					debug.Printf("socks srv->cli TLS hijack %s on %s, retrying via parent\n", reason, url.HostPort)
+					return RetryError{errors.New(reason)}
+				}
+			}
+			total += n
+			sv.setState(svSendRecvResponse)
+			if _, werr := clientConn.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			if total > relayVisitThreshold {
+				sv.updateVisit()
+			}
+		}
 		if err != nil {
 			if sv.maybeFake() && (maybeBlocked(err) || (config.DetectSSLErr && sv.clientSentTLS.Load() && err == io.EOF && !parentProxy.empty())) {
 				siteStat.TempBlocked(url)
@@ -450,31 +503,6 @@ func copySocksServer2Client(sv *serverConn, clientConn net.Conn, url *URL) error
 			}
 			return err
 		}
-		if total == 0 && sv.maybeFake() && config.DetectSSLErr && sv.clientSentTLS.Load() && !parentProxy.empty() {
-			if hijacked, reason := detectTLSHijackServerReply(buf[:n]); hijacked {
-				siteStat.TempBlocked(url)
-				routeEvents.Record(RouteEvent{
-					Protocol: "SOCKS5",
-					Host:     url.Host,
-					HostPort: url.HostPort,
-					Domain:   url.Domain,
-					Client:   remoteHost(clientConn.RemoteAddr()),
-					Action:   "retry-proxy",
-					Reason:   reason,
-					Upstream: "direct",
-				})
-				debug.Printf("socks srv->cli TLS hijack %s on %s, retrying via parent\n", reason, url.HostPort)
-				return RetryError{errors.New(reason)}
-			}
-		}
-		total += n
-		sv.setState(svSendRecvResponse)
-		if _, werr := clientConn.Write(buf[:n]); werr != nil {
-			return werr
-		}
-		if total > relayVisitThreshold {
-			sv.updateVisit()
-		}
 	}
 }
 
@@ -483,17 +511,13 @@ func relayBidirectional(clientConn net.Conn, sv *serverConn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		io.Copy(sv, clientConn)
-		if !closeWrite(sv.Conn) {
-			sv.Conn.Close()
-		}
+		_, err := io.Copy(sv, clientConn)
+		halfCloseOrClose(sv.Conn, err)
 	}()
 	go func() {
 		defer wg.Done()
-		io.Copy(&visitWriter{Writer: clientConn, sv: sv}, sv)
-		if !closeWrite(clientConn) {
-			clientConn.Close()
-		}
+		_, err := io.Copy(&visitWriter{Writer: clientConn, sv: sv}, sv)
+		halfCloseOrClose(clientConn, err)
 	}()
 	wg.Wait()
 }

@@ -3,9 +3,72 @@
 package main
 
 import (
+	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+type acceptErrorBackoff struct {
+	backoff    time.Duration
+	lastLog    time.Time
+	suppressed int
+}
+
+func (b *acceptErrorBackoff) reset() {
+	b.backoff = 0
+	b.suppressed = 0
+}
+
+func (b *acceptErrorBackoff) onError(listener, addr string, err error) {
+	const (
+		minAcceptBackoff  = 5 * time.Millisecond
+		maxAcceptBackoff  = time.Second
+		acceptLogInterval = 5 * time.Second
+	)
+	if isErrTooManyOpenFd(err) {
+		connPool.CloseAll()
+	}
+	if b.backoff <= 0 {
+		b.backoff = minAcceptBackoff
+	} else {
+		b.backoff *= 2
+		if b.backoff > maxAcceptBackoff {
+			b.backoff = maxAcceptBackoff
+		}
+	}
+	now := time.Now()
+	if b.lastLog.IsZero() || now.Sub(b.lastLog) >= acceptLogInterval {
+		if b.suppressed > 0 {
+			errl.Printf("%s proxy(%s) accept %v (suppressed %d repeated errors)\n", listener, addr, err, b.suppressed)
+			b.suppressed = 0
+		} else {
+			errl.Printf("%s proxy(%s) accept %v\n", listener, addr, err)
+		}
+		b.lastLog = now
+	} else {
+		b.suppressed++
+	}
+	time.Sleep(b.backoff)
+}
+
+var maxActiveTCPClients int32 = 4096
+
+func canAcceptTCPClient() bool {
+	limit := atomic.LoadInt32(&maxActiveTCPClients)
+	return limit <= 0 || getCliCnt() < limit
+}
+
+func prepareAcceptedClientConn(conn net.Conn, listener string) bool {
+	if !canAcceptTCPClient() {
+		errl.Printf("%s proxy rejected connection from %s: active clients reached limit (%d)\n",
+			listener, conn.RemoteAddr(), atomic.LoadInt32(&maxActiveTCPClients))
+		conn.Close()
+		return false
+	}
+	enableTCPKeepAlive(conn)
+	return true
+}
 
 var status struct {
 	cliCnt          int32          // number of client connections

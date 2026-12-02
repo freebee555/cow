@@ -172,22 +172,19 @@ var pacHeader = []byte("HTTP/1.1 200 OK\r\nServer: cow-proxy\r\n" +
 	"Content-Type: application/x-ns-proxy-autoconfig\r\nConnection: close\r\n\r\n")
 
 // Different client will have different proxy URL, so generate it upon each request.
-func genPAC(c *clientConn) []byte {
+func genPAC(c *clientConn) ([]byte, error) {
 	buf := new(bytes.Buffer)
 
 	hproxy, ok := c.proxy.(*httpProxy)
 	if !ok {
-		panic("sendPAC should only be called for http proxy")
+		return nil, fmt.Errorf("genPAC called for non-http proxy %T", c.proxy)
 	}
 
 	proxyAddr := hproxy.addrInPAC
 	if proxyAddr == "" {
 		host, _, err := net.SplitHostPort(c.LocalAddr().String())
-		// This is the only check to split host port on tcp addr's string
-		// representation in COW. Keep it so we will notice if there's any
-		// problem in the future.
 		if err != nil {
-			panic("split host port on local address error")
+			return nil, fmt.Errorf("split host port on local address %q: %w", c.LocalAddr().String(), err)
 		}
 		proxyAddr = net.JoinHostPort(host, hproxy.port)
 	}
@@ -200,7 +197,7 @@ func genPAC(c *clientConn) []byte {
 		pacproxy := fmt.Sprintf("function FindProxyForURL(url, host) { return 'PROXY %s; DIRECT'; };",
 			proxyAddr)
 		buf.Write([]byte(pacproxy))
-		return buf.Bytes()
+		return buf.Bytes(), nil
 	}
 
 	data := struct {
@@ -216,9 +213,9 @@ func genPAC(c *clientConn) []byte {
 	buf.Write(pacHeader)
 	if err := pac.template.Execute(buf, data); err != nil {
 		errl.Println("Error generating pac file:", err)
-		panic("Error generating pac file")
+		return nil, err
 	}
-	return buf.Bytes()
+	return buf.Bytes(), nil
 }
 
 func initPAC() {
@@ -226,6 +223,7 @@ func initPAC() {
 	// initPAC is done, direct list is updated
 	updateDirectList()
 	go func() {
+		defer recoverGoroutine("initPAC")
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {
@@ -240,7 +238,13 @@ func initPAC() {
 }
 
 func sendPAC(c *clientConn) error {
-	_, err := c.Write(genPAC(c))
+	data, err := genPAC(c)
+	if err != nil {
+		errl.Printf("cli(%s) error generating PAC: %v\n", c.RemoteAddr(), err)
+		sendErrorPage(c, "500 internal error", "Failed to generate PAC", err.Error())
+		return err
+	}
+	_, err = c.Write(data)
 	if err != nil {
 		debug.Printf("cli(%s) error sending PAC: %s", c.RemoteAddr(), err)
 	}
