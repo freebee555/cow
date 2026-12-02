@@ -125,6 +125,7 @@ func buildWebStatus() webStatusResponse {
 	if bp, ok := parentProxy.(*backupParentPool); ok {
 		parents = bp.statuses()
 	}
+	parents = append(parents, namedParentProxies.statuses()...)
 	if parents == nil {
 		parents = []ParentStatus{}
 	}

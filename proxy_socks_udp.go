@@ -307,16 +307,24 @@ func (ts *udpTargetSet) contains(addr net.Addr, now time.Time) bool {
 	return true
 }
 
+type socksUDPUpstreamSlot struct {
+	assoc      *socksUDPAssoc
+	udp        net.PacketConn
+	backoff    time.Duration
+	retryAfter time.Time
+}
+
 type socksUDPSession struct {
 	clientConn         net.Conn
 	clientUDP          net.PacketConn
 	expectedClientIP   net.IP
 	expectedClientPort uint16
 
-	listenPacket    func(network, address string) (net.PacketConn, error)
-	associateParent func() (*socksUDPAssoc, error)
-	resolveUDP      func(host string, port uint16) (net.Addr, error)
-	now             func() time.Time
+	listenPacket         func(network, address string) (net.PacketConn, error)
+	associateParent      func() (*socksUDPAssoc, error)
+	associateNamedParent func(name string) (*socksUDPAssoc, error)
+	resolveUDP           func(host string, port uint16) (net.Addr, error)
+	now                  func() time.Time
 
 	idleTimeout       time.Duration
 	upstreamRetryBase time.Duration
@@ -334,6 +342,7 @@ type socksUDPSession struct {
 	upstreamUDP        net.PacketConn
 	upstreamBackoff    time.Duration
 	upstreamRetryAfter time.Time
+	namedUpstreams     map[string]*socksUDPUpstreamSlot
 
 	loggedMu  sync.Mutex
 	loggedDst map[string]bool
@@ -354,20 +363,22 @@ func defaultResolveUDPAddr(host string, port uint16) (net.Addr, error) {
 
 func newSocksUDPSession(clientConn net.Conn, clientUDP net.PacketConn, expectedClientIP net.IP, expectedClientPort uint16) *socksUDPSession {
 	s := &socksUDPSession{
-		clientConn:         clientConn,
-		clientUDP:          clientUDP,
-		expectedClientIP:   expectedClientIP,
-		expectedClientPort: expectedClientPort,
-		listenPacket:       net.ListenPacket,
-		associateParent:    parentProxy.associateUDP,
-		resolveUDP:         defaultResolveUDPAddr,
-		now:                time.Now,
-		idleTimeout:        defaultSocksUDPIdleTimeout,
-		upstreamRetryBase:  defaultSocksUDPUpstreamRetryBase,
-		upstreamRetryMax:   defaultSocksUDPUpstreamRetryMax,
-		directTargets:      newUDPTargetSet(defaultSocksUDPTargetTTL, maxSocksUDPTargets),
-		loggedDst:          make(map[string]bool),
-		done:               make(chan struct{}),
+		clientConn:           clientConn,
+		clientUDP:            clientUDP,
+		expectedClientIP:     expectedClientIP,
+		expectedClientPort:   expectedClientPort,
+		listenPacket:         net.ListenPacket,
+		associateParent:      parentProxy.associateUDP,
+		associateNamedParent: associateRuleProxyUDP,
+		resolveUDP:           defaultResolveUDPAddr,
+		now:                  time.Now,
+		idleTimeout:          defaultSocksUDPIdleTimeout,
+		upstreamRetryBase:    defaultSocksUDPUpstreamRetryBase,
+		upstreamRetryMax:     defaultSocksUDPUpstreamRetryMax,
+		directTargets:        newUDPTargetSet(defaultSocksUDPTargetTTL, maxSocksUDPTargets),
+		namedUpstreams:       make(map[string]*socksUDPUpstreamSlot),
+		loggedDst:            make(map[string]bool),
+		done:                 make(chan struct{}),
 	}
 	s.touch()
 	return s
@@ -412,6 +423,18 @@ func (s *socksUDPSession) close() {
 		upAssoc := s.upstreamAssoc
 		s.upstreamUDP = nil
 		s.upstreamAssoc = nil
+		var namedClose []*socksUDPUpstreamSlot
+		for _, slot := range s.namedUpstreams {
+			if slot != nil && (slot.udp != nil || slot.assoc != nil) {
+				namedClose = append(namedClose, &socksUDPUpstreamSlot{
+					udp:   slot.udp,
+					assoc: slot.assoc,
+				})
+				slot.udp = nil
+				slot.assoc = nil
+			}
+		}
+		s.namedUpstreams = nil
 		s.upstreamMu.Unlock()
 
 		if upUDP != nil {
@@ -419,6 +442,14 @@ func (s *socksUDPSession) close() {
 		}
 		if upAssoc != nil {
 			upAssoc.Close()
+		}
+		for _, slot := range namedClose {
+			if slot.udp != nil {
+				slot.udp.Close()
+			}
+			if slot.assoc != nil {
+				slot.assoc.Close()
+			}
 		}
 	})
 }
@@ -560,7 +591,7 @@ func (s *socksUDPSession) getOrInitDirect() (net.PacketConn, error) {
 	return pc, nil
 }
 
-func (s *socksUDPSession) noteUpstreamFailureLocked(now time.Time) {
+func (s *socksUDPSession) nextUpstreamBackoff(cur time.Duration) time.Duration {
 	base := s.upstreamRetryBase
 	if base <= 0 {
 		base = defaultSocksUDPUpstreamRetryBase
@@ -569,14 +600,18 @@ func (s *socksUDPSession) noteUpstreamFailureLocked(now time.Time) {
 	if maxDelay < base {
 		maxDelay = base
 	}
-	if s.upstreamBackoff <= 0 {
-		s.upstreamBackoff = base
-	} else {
-		s.upstreamBackoff *= 2
-		if s.upstreamBackoff > maxDelay {
-			s.upstreamBackoff = maxDelay
-		}
+	if cur <= 0 {
+		return base
 	}
+	next := cur * 2
+	if next > maxDelay {
+		next = maxDelay
+	}
+	return next
+}
+
+func (s *socksUDPSession) noteUpstreamFailureLocked(now time.Time) {
+	s.upstreamBackoff = s.nextUpstreamBackoff(s.upstreamBackoff)
 	s.upstreamRetryAfter = now.Add(s.upstreamBackoff)
 }
 
@@ -591,6 +626,57 @@ func (s *socksUDPSession) resetUpstreamBackoff() {
 	s.upstreamBackoff = 0
 	s.upstreamRetryAfter = time.Time{}
 	s.upstreamMu.Unlock()
+}
+
+func (s *socksUDPSession) getOrCreateNamedSlotLocked(proxyName string) *socksUDPUpstreamSlot {
+	if s.namedUpstreams == nil {
+		s.namedUpstreams = make(map[string]*socksUDPUpstreamSlot)
+	}
+	slot := s.namedUpstreams[proxyName]
+	if slot == nil {
+		slot = &socksUDPUpstreamSlot{}
+		s.namedUpstreams[proxyName] = slot
+	}
+	return slot
+}
+
+func (s *socksUDPSession) noteNamedUpstreamFailure(proxyName string) {
+	now := s.now()
+	s.upstreamMu.Lock()
+	slot := s.getOrCreateNamedSlotLocked(proxyName)
+	slot.backoff = s.nextUpstreamBackoff(slot.backoff)
+	slot.retryAfter = now.Add(slot.backoff)
+	s.upstreamMu.Unlock()
+}
+
+func (s *socksUDPSession) resetNamedUpstreamBackoff(proxyName string) {
+	s.upstreamMu.Lock()
+	if slot := s.namedUpstreams[proxyName]; slot != nil {
+		slot.backoff = 0
+		slot.retryAfter = time.Time{}
+	}
+	s.upstreamMu.Unlock()
+}
+
+func (s *socksUDPSession) resetNamedUpstream(proxyName string, target *socksUDPAssoc) {
+	s.upstreamMu.Lock()
+	slot := s.namedUpstreams[proxyName]
+	if slot == nil || slot.assoc == nil || (target != nil && slot.assoc != target) {
+		s.upstreamMu.Unlock()
+		return
+	}
+	assoc := slot.assoc
+	pc := slot.udp
+	slot.assoc = nil
+	slot.udp = nil
+	s.upstreamMu.Unlock()
+
+	if pc != nil {
+		_ = pc.Close()
+	}
+	if assoc != nil {
+		_ = assoc.Close()
+	}
 }
 
 func (s *socksUDPSession) resetUpstream(target *socksUDPAssoc) {
@@ -676,7 +762,7 @@ func (s *socksUDPSession) getOrInitUpstream() (net.PacketConn, net.Addr, string,
 	}
 	s.upstreamMu.Unlock()
 
-	go s.pumpUpstreamReplies(pc, assoc.relayAddr, assoc)
+	go s.pumpUpstreamReplies(pc, assoc.relayAddr, assoc, "")
 	if assoc.ctrlConn != nil {
 		go func(a *socksUDPAssoc) {
 			defer s.wg.Done()
@@ -685,11 +771,105 @@ func (s *socksUDPSession) getOrInitUpstream() (net.PacketConn, net.Addr, string,
 		}(assoc)
 	}
 
-	srv := ""
-	if assoc.parent != nil {
-		srv = assoc.parent.server
-	}
+	srv := socksParentLabel(assoc.parent)
 	return pc, assoc.relayAddr, srv, assoc, nil
+}
+
+func (s *socksUDPSession) getOrInitNamedUpstream(proxyName string) (net.PacketConn, net.Addr, string, *socksUDPAssoc, error) {
+	s.upstreamMu.Lock()
+	if s.isClosed() {
+		s.upstreamMu.Unlock()
+		return nil, nil, "", nil, errors.New("socks5 udp session closed")
+	}
+	slot := s.getOrCreateNamedSlotLocked(proxyName)
+	if slot.udp != nil && slot.assoc != nil {
+		pc := slot.udp
+		assoc := slot.assoc
+		s.upstreamMu.Unlock()
+		return pc, assoc.relayAddr, socksParentLabel(assoc.parent), assoc, nil
+	}
+	now := s.now()
+	if !slot.retryAfter.IsZero() && now.Before(slot.retryAfter) {
+		wait := slot.retryAfter.Sub(now)
+		s.upstreamMu.Unlock()
+		return nil, nil, "", nil, fmt.Errorf("socks5 udp upstream (%s) in reconnect cooldown (%v remaining)", proxyName, wait.Round(time.Millisecond))
+	}
+	s.upstreamMu.Unlock()
+
+	assocFn := s.associateNamedParent
+	if assocFn == nil {
+		assocFn = associateRuleProxyUDP
+	}
+	assoc, err := assocFn(proxyName)
+	if err != nil {
+		s.noteNamedUpstreamFailure(proxyName)
+		return nil, nil, "", nil, err
+	}
+	pc, err := s.listenPacket("udp", ":0")
+	if err != nil {
+		assoc.Close()
+		s.noteNamedUpstreamFailure(proxyName)
+		return nil, nil, "", nil, err
+	}
+
+	s.upstreamMu.Lock()
+	if s.isClosed() {
+		s.upstreamMu.Unlock()
+		_ = pc.Close()
+		_ = assoc.Close()
+		return nil, nil, "", nil, errors.New("socks5 udp session closed")
+	}
+	slot = s.getOrCreateNamedSlotLocked(proxyName)
+	if slot.udp != nil && slot.assoc != nil {
+		existingPC := slot.udp
+		existingAssoc := slot.assoc
+		s.upstreamMu.Unlock()
+		_ = pc.Close()
+		_ = assoc.Close()
+		return existingPC, existingAssoc.relayAddr, socksParentLabel(existingAssoc.parent), existingAssoc, nil
+	}
+	slot.assoc = assoc
+	slot.udp = pc
+	s.wg.Add(1)
+	if assoc.ctrlConn != nil {
+		s.wg.Add(1)
+	}
+	s.upstreamMu.Unlock()
+
+	go s.pumpUpstreamReplies(pc, assoc.relayAddr, assoc, proxyName)
+	if assoc.ctrlConn != nil {
+		go func(name string, a *socksUDPAssoc) {
+			defer s.wg.Done()
+			_, _ = io.Copy(io.Discard, a.ctrlConn)
+			s.resetNamedUpstream(name, a)
+		}(proxyName, assoc)
+	}
+
+	return pc, assoc.relayAddr, socksParentLabel(assoc.parent), assoc, nil
+}
+
+func (s *socksUDPSession) sendViaNamedUpstream(proxyName string, pkt []byte) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		upPC, relayAddr, srvLabel, assoc, err := s.getOrInitNamedUpstream(proxyName)
+		if err != nil {
+			return "", err
+		}
+		if _, err = upPC.WriteTo(pkt, relayAddr); err == nil {
+			s.resetNamedUpstreamBackoff(proxyName)
+			return srvLabel, nil
+		}
+		lastErr = err
+		s.resetNamedUpstream(proxyName, assoc)
+		if s.isClosed() {
+			return "", err
+		}
+	}
+	s.noteNamedUpstreamFailure(proxyName)
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", errors.New("socks5 udp named upstream relay write failed")
 }
 
 func (s *socksUDPSession) sendViaUpstream(pkt []byte) (string, error) {
@@ -767,9 +947,15 @@ func (s *socksUDPSession) pumpDirectReplies(pc net.PacketConn) {
 	}
 }
 
-func (s *socksUDPSession) pumpUpstreamReplies(pc net.PacketConn, expectedRelay net.Addr, assoc *socksUDPAssoc) {
+func (s *socksUDPSession) pumpUpstreamReplies(pc net.PacketConn, expectedRelay net.Addr, assoc *socksUDPAssoc, proxyName string) {
 	defer s.wg.Done()
-	defer s.resetUpstream(assoc)
+	defer func() {
+		if proxyName != "" {
+			s.resetNamedUpstream(proxyName, assoc)
+		} else {
+			s.resetUpstream(assoc)
+		}
+	}()
 
 	buf := udpBufPool.Get().([]byte)
 	defer udpBufPool.Put(buf)
@@ -875,6 +1061,14 @@ func (s *socksUDPSession) run() {
 			continue
 		}
 		fallbackFromProxy := false
+		if decision.mode == routeProxyOnly && decision.proxyName != "" {
+			if srvLabel, uerr := s.sendViaNamedUpstream(decision.proxyName, buf[:n]); uerr == nil {
+				s.recordEventOnce(&url, "proxy", decision.reason, srvLabel)
+			} else {
+				s.recordRateLimitedEvent(dstHost, dstPort, "failed", decision.reason, uerr.Error())
+			}
+			continue
+		}
 		if decision.mode == routeProxyOnly || decision.mode == routeProxyWithDirectFallback {
 			if hasParent {
 				if srvLabel, uerr := s.sendViaUpstream(buf[:n]); uerr == nil {

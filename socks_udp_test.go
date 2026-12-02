@@ -1302,3 +1302,149 @@ func TestSocksUDPDirectRecoveryAndWriteError(t *testing.T) {
 		}
 	})
 }
+
+func TestSocksUDPNamedRuleProxyNoFallback(t *testing.T) {
+	origParent := parentProxy
+	origSS := siteStat
+	origConfig := config
+	origEvents := routeEvents
+	origRM := ruleManager
+	defer func() {
+		parentProxy = origParent
+		siteStat = origSS
+		config = origConfig
+		routeEvents = origEvents
+		ruleManager = origRM
+		namedParentProxies.reset()
+	}()
+
+	initConfig("")
+	siteStat = newSiteStat()
+	siteStat.load("")
+	routeEvents = newEventRing(50)
+	namedParentProxies.reset()
+
+	r1, _, err := parseRuleSetBytes([]byte(`{"version":2,"rules":[{"domain_suffix":"udp1.test"}]}`), "json")
+	if err != nil {
+		t.Fatalf("parseRuleSetBytes r1: %v", err)
+	}
+	r2, _, err := parseRuleSetBytes([]byte(`{"version":2,"rules":[{"domain_suffix":"udp2.test"}]}`), "json")
+	if err != nil {
+		t.Fatalf("parseRuleSetBytes r2: %v", err)
+	}
+	rm := newRuleManager()
+	rm.snapshot.Store(&ruleSnapshot{
+		sets: []*compiledRuleSet{
+			{cfg: RuleSetConfig{Name: "udp-p1", Action: "proxy1"}, actualFmt: "json", rules: r1, loaded: true},
+			{cfg: RuleSetConfig{Name: "udp-p2", Action: "proxy2"}, actualFmt: "json", rules: r2, loaded: true},
+		},
+	})
+	ruleManager = rm
+
+	mnet := newMemUDPNet()
+	clientCtrlSrv, clientCtrlCli := net.Pipe()
+	defer clientCtrlCli.Close()
+
+	proxyClientUDP := mnet.bind("127.0.0.1", 0)
+	clientAppUDP := mnet.bind("192.168.10.2", 45001)
+	upstream1Relay := mnet.bind("10.0.0.2", 10810)
+	upstream1CtrlSrv, upstream1CtrlCli := net.Pipe()
+	defer upstream1CtrlCli.Close()
+
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, from, err := upstream1Relay.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			host, port, pay, err := parseSocksUDPPacket(buf[:n])
+			if err != nil {
+				continue
+			}
+			replyPkt, _ := encodeSocksUDPPacket(host, port, append([]byte("via-proxy1:"), pay...))
+			upstream1Relay.WriteTo(replyPkt, from)
+		}
+	}()
+
+	sess := newSocksUDPSession(clientCtrlSrv, proxyClientUDP, net.ParseIP("192.168.10.2"), 45001)
+	sess.listenPacket = func(network, address string) (net.PacketConn, error) {
+		return mnet.bind("127.0.0.1", 0), nil
+	}
+	sess.resolveUDP = func(host string, port uint16) (net.Addr, error) {
+		t.Fatalf("direct resolveUDP unexpectedly called for %s:%d", host, port)
+		return nil, errors.New("no direct resolve")
+	}
+	var defaultAssocCalls, p1Calls, p2Calls atomic.Int32
+	sess.associateParent = func() (*socksUDPAssoc, error) {
+		defaultAssocCalls.Add(1)
+		return nil, errors.New("default associate must not be called")
+	}
+	sess.associateNamedParent = func(name string) (*socksUDPAssoc, error) {
+		switch name {
+		case "proxy1":
+			p1Calls.Add(1)
+			return &socksUDPAssoc{
+				ctrlConn:  upstream1CtrlSrv,
+				relayAddr: upstream1Relay.addr,
+				parent:    &socksParent{name: "proxy1", server: "10.0.0.2:1081"},
+			}, nil
+		case "proxy2":
+			p2Calls.Add(1)
+			return nil, errors.New("proxy2 udp associate refused")
+		default:
+			return nil, errors.New("unexpected proxy name: " + name)
+		}
+	}
+
+	sessDone := make(chan struct{})
+	go func() {
+		defer close(sessDone)
+		sess.run()
+	}()
+
+	// 1. udp1.test routes through named proxy1 and receives echo
+	pkt1, _ := encodeSocksUDPPacket("sub.udp1.test", 443, []byte("hello-p1"))
+	clientAppUDP.WriteTo(pkt1, proxyClientUDP.addr)
+	buf := make([]byte, 1024)
+	_ = clientAppUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := clientAppUDP.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("read proxy1 UDP reply: %v", err)
+	}
+	_, _, pay, _ := parseSocksUDPPacket(buf[:n])
+	if string(pay) != "via-proxy1:hello-p1" {
+		t.Fatalf("got %q, want via-proxy1:hello-p1", string(pay))
+	}
+
+	// 2. udp2.test uses failing proxy2 -> must NOT fall back to proxy1, default, or direct
+	pkt2, _ := encodeSocksUDPPacket("sub.udp2.test", 443, []byte("fail-p2"))
+	clientAppUDP.WriteTo(pkt2, proxyClientUDP.addr)
+	deadline := time.Now().Add(2 * time.Second)
+	for p2Calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	clientCtrlCli.Close()
+	<-sessDone
+	clientAppUDP.Close()
+	upstream1Relay.Close()
+
+	if p1Calls.Load() != 1 || p2Calls.Load() != 1 || defaultAssocCalls.Load() != 0 {
+		t.Fatalf("unexpected UDP associate calls: p1=%d p2=%d default=%d", p1Calls.Load(), p2Calls.Load(), defaultAssocCalls.Load())
+	}
+
+	events := routeEvents.List("", "")
+	var sawP1, sawP2Fail bool
+	for _, ev := range events {
+		if ev.Reason == "ruleset:udp-p1" && ev.Action == "proxy" && ev.Upstream == "proxy1 (10.0.0.2:1081)" {
+			sawP1 = true
+		}
+		if ev.Reason == "ruleset:udp-p2" && ev.Action == "failed" {
+			sawP2Fail = true
+		}
+	}
+	if !sawP1 || !sawP2Fail {
+		t.Fatalf("expected UDP events for proxy1 ok and proxy2 failed, got %+v", events)
+	}
+}

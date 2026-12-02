@@ -35,6 +35,7 @@ func reloadRules() {
 
 func resetNetworkState() {
 	parentProxy.resetFailures()
+	namedParentProxies.resetFailures()
 	connPool.CloseAll()
 	info.Println("network recovered, reset parent proxy failure counts and idle pool")
 }

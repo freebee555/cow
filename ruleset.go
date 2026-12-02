@@ -22,8 +22,17 @@ import (
 )
 
 const (
-	maxRuleSetDownloadBytes = 32 << 20
-	ruleSetDownloadTimeout  = 30 * time.Second
+	maxRuleSetDownloadBytes  = 32 << 20
+	ruleSetDownloadTimeout   = 45 * time.Second
+	ruleSetDirectFastTimeout = 5 * time.Second
+	ruleSetItemTimeout       = 2 * time.Minute
+	ruleSetUpdateConcurrency = 4
+	ruleSetFetchMaxAttempts  = 3
+)
+
+var (
+	ruleSetRetryBaseBackoff = 500 * time.Millisecond
+	errRuleSetTooLarge      = errors.New("ruleSet exceeds max allowed size")
 )
 
 // RuleSetStatus summarizes the runtime state of one configured ruleSet for UI/API inspection.
@@ -53,6 +62,7 @@ type compiledRule struct {
 	portRanges     []portRange
 	ipRanges       []ipAddrRange
 	domainMatcher  *srsDomainMatcher
+	adguardMatcher *srsDomainMatcher
 	domainKeywords []string
 	domainRegexes  []*regexp.Regexp
 }
@@ -129,6 +139,7 @@ func (r *compiledRule) addDomainRegexes(patterns []string) error {
 
 func (r *compiledRule) hasDomainConditions() bool {
 	return (r.domainMatcher != nil && (len(r.domainMatcher.labels) > 0 || r.domainMatcher.isLeaf(0))) ||
+		(r.adguardMatcher != nil && (len(r.adguardMatcher.labels) > 0 || r.adguardMatcher.isLeaf(0))) ||
 		len(r.domainKeywords) > 0 ||
 		len(r.domainRegexes) > 0
 }
@@ -138,6 +149,9 @@ func (r *compiledRule) matchDomain(domain string) bool {
 		return false
 	}
 	if r.domainMatcher != nil && r.domainMatcher.Match(domain) {
+		return true
+	}
+	if r.adguardMatcher != nil && r.adguardMatcher.Match(domain) {
 		return true
 	}
 	for _, kw := range r.domainKeywords {
@@ -437,6 +451,32 @@ type compiledRuleSet struct {
 	lastError   string
 }
 
+func (r *compiledRule) entryCount() int {
+	if r.isLogical {
+		total := 0
+		for i := range r.subRules {
+			total += r.subRules[i].entryCount()
+		}
+		return total
+	}
+	return r.domainMatcher.Len() +
+		r.adguardMatcher.Len() +
+		len(r.domainKeywords) +
+		len(r.domainRegexes) +
+		len(r.ipRanges) +
+		len(r.ports) +
+		len(r.portRanges) +
+		len(r.networks)
+}
+
+func (cs *compiledRuleSet) entryCount() int {
+	total := 0
+	for i := range cs.rules {
+		total += cs.rules[i].entryCount()
+	}
+	return total
+}
+
 func (cs *compiledRuleSet) match(domain string, ip netip.Addr, hasIP bool, port uint16, network string) bool {
 	if !cs.loaded {
 		return false
@@ -463,7 +503,7 @@ func (cs *compiledRuleSet) status() RuleSetStatus {
 		Format:    fmtName,
 		Source:    cs.cfg.Source,
 		Remote:    cs.cfg.Remote,
-		RuleCount: len(cs.rules),
+		RuleCount: cs.entryCount(),
 		Loaded:    cs.loaded,
 		LastError: cs.lastError,
 	}
@@ -607,7 +647,7 @@ func (rm *RuleManager) LoadInitial(cfgs []RuleSetConfig, cacheDir string) {
 					if st, serr := os.Stat(path); serr == nil {
 						cs.lastUpdated = st.ModTime()
 					}
-					info.Printf("loaded ruleSet %q (%s, %s, %d rules)\n", cfg.Name, cfg.Action, actualFmt, len(rules))
+					info.Printf("loaded ruleSet %q (%s, %s, %d entries)\n", cfg.Name, cfg.Action, actualFmt, cs.entryCount())
 				} else {
 					cs.lastError = perr.Error()
 					errl.Printf("failed to parse ruleSet %q from %s: %v\n", cfg.Name, path, perr)
@@ -639,6 +679,52 @@ func cloneRuleSetEntry(cs *compiledRuleSet) *compiledRuleSet {
 	}
 }
 
+func (rm *RuleManager) updateOneRuleSet(ctx context.Context, cs *compiledRuleSet, includeRemote bool) {
+	if cs.cfg.Remote && !includeRemote {
+		return
+	}
+
+	itemCtx, cancel := context.WithTimeout(ctx, ruleSetItemTimeout)
+	defer cancel()
+
+	var data []byte
+	var fetchErr error
+	if cs.cfg.Remote {
+		fetchFn := rm.httpGet
+		if fetchFn == nil {
+			fetchFn = defaultFetchRuleSet
+		}
+		data, fetchErr = fetchFn(itemCtx, cs.cfg.Source)
+	} else {
+		data, fetchErr = os.ReadFile(cs.cfg.Source)
+	}
+	if fetchErr != nil {
+		cs.lastError = fetchErr.Error()
+		errl.Printf("failed to update ruleSet %q: %v\n", cs.cfg.Name, fetchErr)
+		return
+	}
+
+	rules, actualFmt, parseErr := parseRuleSetBytes(data, cs.cfg.Format)
+	if parseErr != nil {
+		cs.lastError = parseErr.Error()
+		errl.Printf("failed to parse updated ruleSet %q: %v\n", cs.cfg.Name, parseErr)
+		return
+	}
+
+	if cs.cfg.Remote && rm.cacheDir != "" {
+		if cerr := writeRuleCacheAtomic(ruleCacheFilePath(rm.cacheDir, cs.cfg), data); cerr != nil {
+			errl.Printf("warning: failed to cache ruleSet %q: %v\n", cs.cfg.Name, cerr)
+		}
+	}
+
+	cs.rules = rules
+	cs.actualFmt = actualFmt
+	cs.loaded = true
+	cs.lastUpdated = time.Now()
+	cs.lastError = ""
+	info.Printf("updated ruleSet %q (%s, %s, %d entries)\n", cs.cfg.Name, cs.cfg.Action, actualFmt, cs.entryCount())
+}
+
 func (rm *RuleManager) UpdateAll(ctx context.Context, includeRemote bool) []RuleSetStatus {
 	rm.updateMu.Lock()
 	defer rm.updateMu.Unlock()
@@ -650,50 +736,30 @@ func (rm *RuleManager) UpdateAll(ctx context.Context, includeRemote bool) []Rule
 
 	nextSets := make([]*compiledRuleSet, len(cur.sets))
 	for i, existing := range cur.sets {
-		cs := cloneRuleSetEntry(existing)
-		nextSets[i] = cs
-
-		if cs.cfg.Remote && !includeRemote {
-			continue
-		}
-
-		var data []byte
-		var fetchErr error
-		if cs.cfg.Remote {
-			fetchFn := rm.httpGet
-			if fetchFn == nil {
-				fetchFn = defaultFetchRuleSet
-			}
-			data, fetchErr = fetchFn(ctx, cs.cfg.Source)
-		} else {
-			data, fetchErr = os.ReadFile(cs.cfg.Source)
-		}
-		if fetchErr != nil {
-			cs.lastError = fetchErr.Error()
-			errl.Printf("failed to update ruleSet %q: %v\n", cs.cfg.Name, fetchErr)
-			continue
-		}
-
-		rules, actualFmt, parseErr := parseRuleSetBytes(data, cs.cfg.Format)
-		if parseErr != nil {
-			cs.lastError = parseErr.Error()
-			errl.Printf("failed to parse updated ruleSet %q: %v\n", cs.cfg.Name, parseErr)
-			continue
-		}
-
-		if cs.cfg.Remote && rm.cacheDir != "" {
-			if cerr := writeRuleCacheAtomic(ruleCacheFilePath(rm.cacheDir, cs.cfg), data); cerr != nil {
-				errl.Printf("warning: failed to cache ruleSet %q: %v\n", cs.cfg.Name, cerr)
-			}
-		}
-
-		cs.rules = rules
-		cs.actualFmt = actualFmt
-		cs.loaded = true
-		cs.lastUpdated = time.Now()
-		cs.lastError = ""
-		info.Printf("updated ruleSet %q (%s, %s, %d rules)\n", cs.cfg.Name, cs.cfg.Action, actualFmt, len(rules))
+		nextSets[i] = cloneRuleSetEntry(existing)
 	}
+
+	workers := ruleSetUpdateConcurrency
+	if len(nextSets) < workers {
+		workers = len(nextSets)
+	}
+	jobs := make(chan int, len(nextSets))
+	for i := range nextSets {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				rm.updateOneRuleSet(ctx, nextSets[idx], includeRemote)
+			}
+		}()
+	}
+	wg.Wait()
 
 	rm.snapshot.Store(&ruleSnapshot{sets: nextSets})
 	out := make([]RuleSetStatus, len(nextSets))
@@ -703,14 +769,39 @@ func (rm *RuleManager) UpdateAll(ctx context.Context, includeRemote bool) []Rule
 	return out
 }
 
+func (rm *RuleManager) ruleSetCount() int {
+	snap := rm.snapshot.Load()
+	if snap == nil {
+		return 0
+	}
+	return len(snap.sets)
+}
+
+func ruleSetBatchTimeout(count int) time.Duration {
+	if count <= 0 {
+		return 5 * time.Minute
+	}
+	d := time.Duration(count) * 20 * time.Second
+	if d < 5*time.Minute {
+		d = 5 * time.Minute
+	}
+	if d > 15*time.Minute {
+		d = 15 * time.Minute
+	}
+	return d
+}
+
 func (rm *RuleManager) StartBackground(stop <-chan struct{}, interval time.Duration) {
 	if !rm.HasRemote() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		rm.UpdateAll(ctx, true)
-		cancel()
+		runUpdate := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), ruleSetBatchTimeout(rm.ruleSetCount()))
+			rm.UpdateAll(ctx, true)
+			cancel()
+		}
+		runUpdate()
 
 		if interval <= 0 {
 			return
@@ -720,9 +811,7 @@ func (rm *RuleManager) StartBackground(stop <-chan struct{}, interval time.Durat
 		for {
 			select {
 			case <-ticker.C:
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-				rm.UpdateAll(ctx, true)
-				cancel()
+				runUpdate()
 			case <-stop:
 				return
 			}
@@ -735,30 +824,128 @@ func initRuleSets(stop <-chan struct{}) {
 	ruleManager.StartBackground(stop, config.RuleUpdateInterval)
 }
 
+type httpStatusError struct {
+	code   int
+	status string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d %s", e.code, e.status)
+}
+
+func isRetryableFetchErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, errRuleSetTooLarge) {
+		return false
+	}
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		return se.code >= 500 || se.code == http.StatusTooManyRequests
+	}
+	return true
+}
+
+func fetchWithRetry(ctx context.Context, maxAttempts int, fn func(context.Context) ([]byte, error)) ([]byte, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		data, err := fn(ctx)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if attempt == maxAttempts || !isRetryableFetchErr(ctx, err) {
+			return nil, err
+		}
+		backoff := ruleSetRetryBaseBackoff * time.Duration(attempt)
+		if backoff > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, lastErr
+			}
+		}
+	}
+	return nil, lastErr
+}
+
+func newRuleSetHTTPTransport(dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+	return &http.Transport{
+		DialContext:           dialContext,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+	}
+}
+
+func fetchRuleSetDirect(ctx context.Context, rawURL string, timeout time.Duration) ([]byte, error) {
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tr := newRuleSetHTTPTransport(nil)
+	defer tr.CloseIdleConnections()
+	return fetchURLWithClient(dctx, &http.Client{Timeout: timeout, Transport: tr}, rawURL)
+}
+
+func fetchRuleSetViaParent(ctx context.Context, rawURL string, timeout time.Duration) ([]byte, error) {
+	return fetchWithRetry(ctx, ruleSetFetchMaxAttempts, func(attemptCtx context.Context) ([]byte, error) {
+		pctx, cancel := context.WithTimeout(attemptCtx, timeout)
+		defer cancel()
+		tr := newRuleSetHTTPTransport(func(_ context.Context, network, addr string) (net.Conn, error) {
+			u, err := ParseRequestURI(addr)
+			if err != nil {
+				return nil, err
+			}
+			return parentProxy.connect(u)
+		})
+		defer tr.CloseIdleConnections()
+		return fetchURLWithClient(pctx, &http.Client{Timeout: timeout, Transport: tr}, rawURL)
+	})
+}
+
 func defaultFetchRuleSet(ctx context.Context, rawURL string) ([]byte, error) {
-	data, directErr := fetchURLWithClient(ctx, &http.Client{Timeout: ruleSetDownloadTimeout}, rawURL)
+	if parentProxy == nil || parentProxy.empty() {
+		return fetchWithRetry(ctx, ruleSetFetchMaxAttempts, func(attemptCtx context.Context) ([]byte, error) {
+			return fetchRuleSetDirect(attemptCtx, rawURL, ruleSetDownloadTimeout)
+		})
+	}
+
+	var parsedURL *URL
+	preferProxy := config.AlwaysProxy
+	if u, err := ParseRequestURI(rawURL); err == nil {
+		parsedURL = u
+		if !preferProxy && siteStat != nil && siteStat.GetVisitCnt(u).AsBlocked() {
+			preferProxy = true
+		}
+	}
+
+	if preferProxy {
+		data, proxyErr := fetchRuleSetViaParent(ctx, rawURL, ruleSetDownloadTimeout)
+		if proxyErr == nil {
+			return data, nil
+		}
+		data, directErr := fetchRuleSetDirect(ctx, rawURL, ruleSetDirectFastTimeout)
+		if directErr == nil {
+			return data, nil
+		}
+		return nil, fmt.Errorf("parent proxy: %v; direct: %v", proxyErr, directErr)
+	}
+
+	data, directErr := fetchRuleSetDirect(ctx, rawURL, ruleSetDirectFastTimeout)
 	if directErr == nil {
 		return data, nil
 	}
-	if parentProxy.empty() {
-		return nil, directErr
+	if ctx.Err() == nil && parsedURL != nil && siteStat != nil {
+		siteStat.TempBlocked(parsedURL)
 	}
 
-	// If direct fetch fails (e.g. GitHub raw URL blocked), fall back to configured SOCKS5 parent proxy.
-	proxyClient := &http.Client{
-		Timeout: ruleSetDownloadTimeout,
-		Transport: &http.Transport{
-			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
-				u, err := ParseRequestURI(addr)
-				if err != nil {
-					return nil, err
-				}
-				return parentProxy.connect(u)
-			},
-			DisableKeepAlives: true,
-		},
-	}
-	data, proxyErr := fetchURLWithClient(ctx, proxyClient, rawURL)
+	// If direct fetch fails (e.g. GitHub raw URL blocked), fall back to configured parent proxy.
+	data, proxyErr := fetchRuleSetViaParent(ctx, rawURL, ruleSetDownloadTimeout)
 	if proxyErr != nil {
 		return nil, fmt.Errorf("direct: %v; parent proxy: %v", directErr, proxyErr)
 	}
@@ -777,14 +964,14 @@ func fetchURLWithClient(ctx context.Context, client *http.Client, rawURL string)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d %s", resp.StatusCode, resp.Status)
+		return nil, &httpStatusError{code: resp.StatusCode, status: resp.Status}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRuleSetDownloadBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(data) > maxRuleSetDownloadBytes {
-		return nil, fmt.Errorf("ruleSet exceeds max allowed size (%d bytes)", maxRuleSetDownloadBytes)
+		return nil, fmt.Errorf("%w (%d bytes)", errRuleSetTooLarge, maxRuleSetDownloadBytes)
 	}
 	return data, nil
 }

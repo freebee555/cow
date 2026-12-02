@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -585,5 +586,606 @@ func TestWebRuleSetsAPI(t *testing.T) {
 	}
 	if _, _, ok := rm.Match("sub.web-updated.cn", 443, "tcp"); !ok {
 		t.Fatal("expected ruleSet match after /api/rulesets/update")
+	}
+}
+
+func TestRealSingBoxSRSBinary(t *testing.T) {
+	// Exact 49-byte tor.srs from MetaCubeX/meta-rules-dat (sing branch), domain matcher version 0.
+	torSRS := []byte{
+		0x53, 0x52, 0x53, 0x02, 0x78, 0xda, 0x62, 0x64,
+		0x60, 0x62, 0x60, 0x64, 0x00, 0x83, 0x13, 0x10,
+		0x46, 0xe9, 0xaa, 0x55, 0x2b, 0xf8, 0xf3, 0x8a,
+		0x4a, 0xf2, 0xf3, 0x33, 0x33, 0x4b, 0x2a, 0xf2,
+		0xb8, 0x52, 0xf3, 0xb9, 0xb8, 0xfe, 0x33, 0x00,
+		0x02, 0x00, 0x00, 0xff, 0xff, 0x87, 0xf2, 0x09,
+		0x9d,
+	}
+
+	rules, fmtUsed, err := parseRuleSetBytes(torSRS, "")
+	if err != nil {
+		t.Fatalf("parseRuleSetBytes(tor.srs) failed: %v", err)
+	}
+	if fmtUsed != "srs" || len(rules) == 0 {
+		t.Fatalf("unexpected parse result: fmt=%q len=%d", fmtUsed, len(rules))
+	}
+
+	rm := newRuleManager()
+	rm.snapshot.Store(&ruleSnapshot{
+		sets: []*compiledRuleSet{{
+			cfg:       RuleSetConfig{Name: "tor", Action: RuleActionProxy},
+			actualFmt: fmtUsed,
+			rules:     rules,
+			loaded:    true,
+		}},
+	})
+	if st := rm.Statuses(); len(st) != 1 || st[0].RuleCount != 3 {
+		t.Fatalf("expected tor.srs RuleCount=3 (onion, tor, exit), got %+v", st)
+	}
+
+	for _, matchHost := range []string{
+		"onion",
+		"tor",
+		"exit",
+		"duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion",
+		"sub.a.tor",
+		"relay.exit",
+	} {
+		act, name, ok := rm.Match(matchHost, 443, "tcp")
+		if !ok || act != RuleActionProxy || name != "tor" {
+			t.Errorf("expected tor.srs to match %q, got ok=%v act=%q name=%q", matchHost, ok, act, name)
+		}
+	}
+
+	for _, missHost := range []string{
+		"xtor",
+		"torx",
+		"tor.com",
+		"onion.org",
+		"noexit.com",
+		"example.com",
+	} {
+		if _, _, ok := rm.Match(missHost, 443, "tcp"); ok {
+			t.Errorf("expected tor.srs NOT to match %q", missHost)
+		}
+	}
+}
+
+func TestRuleManagerConcurrentUpdateAllAndBatchTimeout(t *testing.T) {
+	if got := ruleSetBatchTimeout(0); got != 5*time.Minute {
+		t.Fatalf("ruleSetBatchTimeout(0) = %v, want 5m", got)
+	}
+	if got := ruleSetBatchTimeout(16); got != 320*time.Second {
+		t.Fatalf("ruleSetBatchTimeout(16) = %v, want 320s", got)
+	}
+	if got := ruleSetBatchTimeout(100); got != 15*time.Minute {
+		t.Fatalf("ruleSetBatchTimeout(100) = %v, want 15m", got)
+	}
+
+	var inFlight atomic.Int32
+	var peakInFlight atomic.Int32
+	rm := newRuleManager()
+	rm.httpGet = func(ctx context.Context, rawURL string) ([]byte, error) {
+		cur := inFlight.Add(1)
+		for {
+			prev := peakInFlight.Load()
+			if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		select {
+		case <-time.After(40 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if rawURL == "https://example.com/fail.json" {
+			return nil, errors.New("boom")
+		}
+		return []byte(`{"version":2,"rules":[{"domain_suffix":"` + filepath.Base(rawURL) + `"}]}`), nil
+	}
+
+	cfgs := []RuleSetConfig{
+		{Name: "r0", Action: RuleActionProxy, Format: "json", Source: "https://example.com/a.test", Remote: true},
+		{Name: "r1", Action: RuleActionProxy, Format: "json", Source: "https://example.com/b.test", Remote: true},
+		{Name: "r2", Action: RuleActionDirect, Format: "json", Source: "https://example.com/c.test", Remote: true},
+		{Name: "r3", Action: RuleActionDirect, Format: "json", Source: "https://example.com/d.test", Remote: true},
+		{Name: "r4", Action: RuleActionBlock, Format: "json", Source: "https://example.com/e.test", Remote: true},
+		{Name: "r5", Action: RuleActionProxy, Format: "json", Source: "https://example.com/fail.json", Remote: true},
+	}
+	rm.LoadInitial(cfgs, t.TempDir())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	statuses := rm.UpdateAll(ctx, true)
+	if len(statuses) != len(cfgs) {
+		t.Fatalf("statuses len = %d, want %d", len(statuses), len(cfgs))
+	}
+	if peakInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent remote updates (peak >= 2), got %d", peakInFlight.Load())
+	}
+	for i := 0; i < 5; i++ {
+		if statuses[i].Name != cfgs[i].Name || !statuses[i].Loaded || statuses[i].LastError != "" {
+			t.Fatalf("unexpected status[%d]: %+v", i, statuses[i])
+		}
+	}
+	if statuses[5].Loaded || statuses[5].LastError == "" {
+		t.Fatalf("expected r5 failure recorded, got %+v", statuses[5])
+	}
+	if act, name, ok := rm.Match("sub.d.test", 443, "tcp"); !ok || act != RuleActionDirect || name != "r3" {
+		t.Fatalf("unexpected match for r3: ok=%v act=%q name=%q", ok, act, name)
+	}
+}
+
+type stubParentPool struct {
+	payload []byte
+	calls   atomic.Int32
+}
+
+func (p *stubParentPool) add(ParentProxy) {}
+func (p *stubParentPool) empty() bool     { return false }
+func (p *stubParentPool) associateUDP() (*socksUDPAssoc, error) {
+	return nil, errors.New("unsupported")
+}
+func (p *stubParentPool) resetFailures() {}
+func (p *stubParentPool) connect(url *URL) (net.Conn, error) {
+	p.calls.Add(1)
+	clientConn, serverConn := net.Pipe()
+	go func() {
+		defer serverConn.Close()
+		br := bufio.NewReader(serverConn)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		_ = req.Body.Close()
+		body := string(p.payload)
+		resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+			strconv.Itoa(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+		_, _ = io.WriteString(serverConn, resp)
+	}()
+	return clientConn, nil
+}
+
+func TestDefaultFetchRuleSetParentFallback(t *testing.T) {
+	origParent := parentProxy
+	origConfig := config
+	origSiteStat := siteStat
+	defer func() {
+		parentProxy = origParent
+		config = origConfig
+		siteStat = origSiteStat
+	}()
+
+	initConfig("")
+	config.AlwaysProxy = false
+	siteStat = newSiteStat()
+	pool := &stubParentPool{
+		payload: []byte(`{"version":2,"rules":[{"domain_suffix":"fallback.cn"}]}`),
+	}
+	parentProxy = pool
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Unreachable host fails fast on direct (or immediately in sandbox) and falls back to parentProxy.
+	targetURL := "http://unreachable-ruleset-host.invalid/rules.json"
+	data, err := defaultFetchRuleSet(ctx, targetURL)
+	if err != nil {
+		t.Fatalf("defaultFetchRuleSet failed: %v", err)
+	}
+	if !bytes.Equal(data, pool.payload) {
+		t.Fatalf("unexpected payload %q", string(data))
+	}
+	if pool.calls.Load() != 1 {
+		t.Fatalf("expected 1 parent proxy call, got %d", pool.calls.Load())
+	}
+
+	u, _ := ParseRequestURI(targetURL)
+	if !siteStat.GetVisitCnt(u).AsBlocked() {
+		t.Fatal("expected unreachable host to be marked TempBlocked after direct failure")
+	}
+
+	// Second call goes directly via parent proxy cleanly.
+	data2, err := defaultFetchRuleSet(ctx, targetURL)
+	if err != nil || !bytes.Equal(data2, pool.payload) {
+		t.Fatalf("second defaultFetchRuleSet failed: err=%v len=%d", err, len(data2))
+	}
+	if pool.calls.Load() != 2 {
+		t.Fatalf("expected 2 parent proxy calls, got %d", pool.calls.Load())
+	}
+}
+
+func TestRuleSetEntryCount(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. JSON ruleSet with 1 top-level default rule + 1 logical OR rule containing multiple entries
+	jsonPath := filepath.Join(dir, "mixed.json")
+	jsonContent := `{
+  "version": 2,
+  "rules": [
+    {
+      "domain": ["a.com", "b.com"],
+      "domain_suffix": ["c.cn", ".d.cn"],
+      "domain_keyword": ["kw1", "kw2"],
+      "domain_regex": ["^ad\\d+\\.com$"],
+      "ip_cidr": ["1.1.1.0/24", "240e::/20"],
+      "port": [80, 443]
+    },
+    {
+      "type": "logical",
+      "mode": "or",
+      "rules": [
+        {"network": ["udp"]},
+        {"port_range": ["8000:8080"], "domain": ["e.com"]}
+      ]
+    }
+  ]
+}`
+	if err := os.WriteFile(jsonPath, []byte(jsonContent), 0644); err != nil {
+		t.Fatalf("write json: %v", err)
+	}
+
+	// Expected entries: 2 domains + 2 suffixes + 2 keywords + 1 regex + 2 ip_cidrs + 2 ports + 1 network + 1 port_range + 1 domain = 14
+	const wantJSONCount = 14
+
+	// 2. Binary SRS ruleSet with 3 domain keys + 2 IP ranges = 5
+	dm := buildSRSDomainMatcher([]string{"exact.org"}, []string{"suffix1.org", ".suffix2.org"})
+	r1, _ := parseCIDRToRange("10.0.0.0/8")
+	r2, _ := parseCIDRToRange("192.168.0.0/16")
+	var body bytes.Buffer
+	_ = writeUvarint(&body, 1)
+	body.WriteByte(srsRuleTypeDefault)
+	body.WriteByte(srsItemDomain)
+	if err := writeSRSDomainMatcher(&body, dm); err != nil {
+		t.Fatalf("writeSRSDomainMatcher: %v", err)
+	}
+	body.WriteByte(srsItemIPCIDR)
+	if err := writeSRSIPSet(&body, []ipAddrRange{r1, r2}); err != nil {
+		t.Fatalf("writeSRSIPSet: %v", err)
+	}
+	body.WriteByte(srsItemFinal)
+	body.WriteByte(0)
+
+	srsPath := filepath.Join(dir, "sample.srs")
+	if err := os.WriteFile(srsPath, buildTestSRSBinary(t, 3, body.Bytes()), 0644); err != nil {
+		t.Fatalf("write srs: %v", err)
+	}
+
+	rm := newRuleManager()
+	rm.LoadInitial([]RuleSetConfig{
+		{Name: "mixed-json", Action: RuleActionBlock, Format: "json", Source: jsonPath},
+		{Name: "sample-srs", Action: RuleActionDirect, Format: "srs", Source: srsPath},
+	}, "")
+
+	statuses := rm.Statuses()
+	if len(statuses) != 2 {
+		t.Fatalf("expected 2 statuses, got %d", len(statuses))
+	}
+	if statuses[0].RuleCount != wantJSONCount {
+		t.Fatalf("mixed-json RuleCount = %d, want %d", statuses[0].RuleCount, wantJSONCount)
+	}
+	if statuses[1].RuleCount != 5 {
+		t.Fatalf("sample-srs RuleCount = %d, want 5", statuses[1].RuleCount)
+	}
+}
+
+type scriptedParentPool struct {
+	handler func(attempt int) string
+	calls   atomic.Int32
+}
+
+func (p *scriptedParentPool) add(ParentProxy) {}
+func (p *scriptedParentPool) empty() bool     { return false }
+func (p *scriptedParentPool) associateUDP() (*socksUDPAssoc, error) {
+	return nil, errors.New("unsupported")
+}
+func (p *scriptedParentPool) resetFailures() {}
+func (p *scriptedParentPool) connect(url *URL) (net.Conn, error) {
+	n := int(p.calls.Add(1))
+	clientConn, serverConn := net.Pipe()
+	go func() {
+		defer serverConn.Close()
+		br := bufio.NewReader(serverConn)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		_ = req.Body.Close()
+		_, _ = io.WriteString(serverConn, p.handler(n))
+	}()
+	return clientConn, nil
+}
+
+func TestDefaultFetchRuleSetRetriesUnexpectedEOF(t *testing.T) {
+	origParent := parentProxy
+	origConfig := config
+	origSiteStat := siteStat
+	origBackoff := ruleSetRetryBaseBackoff
+	defer func() {
+		parentProxy = origParent
+		config = origConfig
+		siteStat = origSiteStat
+		ruleSetRetryBaseBackoff = origBackoff
+	}()
+
+	initConfig("")
+	config.AlwaysProxy = true
+	siteStat = newSiteStat()
+	ruleSetRetryBaseBackoff = 10 * time.Millisecond
+
+	wantBody := `{"version":2,"rules":[{"domain_suffix":"retry-ok.cn"}]}`
+	pool := &scriptedParentPool{
+		handler: func(attempt int) string {
+			if attempt == 1 {
+				// Truncated response body forces net/http to return io.ErrUnexpectedEOF
+				return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\nshort"
+			}
+			return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+				strconv.Itoa(len(wantBody)) + "\r\nConnection: close\r\n\r\n" + wantBody
+		},
+	}
+	parentProxy = pool
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	targetURL := "http://unreachable-retry-host.invalid/rules.json"
+	data, err := defaultFetchRuleSet(ctx, targetURL)
+	if err != nil {
+		t.Fatalf("expected retry to recover from unexpected EOF, got err: %v", err)
+	}
+	if string(data) != wantBody {
+		t.Fatalf("unexpected body %q, want %q", string(data), wantBody)
+	}
+	if got := pool.calls.Load(); got != 2 {
+		t.Fatalf("expected 2 parent attempts (1 truncated + 1 ok), got %d", got)
+	}
+
+	// Non-retryable HTTP 404 must not retry inside fetchRuleSetViaParent.
+	pool404 := &scriptedParentPool{
+		handler: func(attempt int) string {
+			return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+		},
+	}
+	parentProxy = pool404
+	if _, err := defaultFetchRuleSet(ctx, targetURL); err == nil {
+		t.Fatal("expected HTTP 404 to fail")
+	}
+	if got := pool404.calls.Load(); got != 1 {
+		t.Fatalf("expected HTTP 404 NOT to retry via parent proxy, got %d calls", got)
+	}
+}
+
+func TestSRSAdGuardDomainAndWildcards(t *testing.T) {
+	// Mimic real anti-ad-sing-box.srs structure:
+	// Logical AND of:
+	//   #0: adguard_domain whitelist (invert=true)
+	//   #1: adguard_domain blocklist (invert=false)
+	whiteDM := buildSRSDomainMatcher(nil, []string{"ads.finance", "profile*.se.360.cn"})
+	blockDM := buildSRSDomainMatcher(nil, []string{"doubleclick.net", "admob.*", "adservice*.*", "ads.finance", "se.360.cn"})
+
+	var body bytes.Buffer
+	_ = writeUvarint(&body, 1) // 1 top-level rule
+	body.WriteByte(srsRuleTypeLogical)
+	body.WriteByte(srsLogicalAnd)
+	_ = writeUvarint(&body, 2)
+
+	// Subrule #0: whitelist with invert=true
+	body.WriteByte(srsRuleTypeDefault)
+	body.WriteByte(srsItemAdGuardDomain)
+	if err := writeSRSDomainMatcher(&body, whiteDM); err != nil {
+		t.Fatalf("write whitelist adguard matcher: %v", err)
+	}
+	body.WriteByte(srsItemFinal)
+	body.WriteByte(1) // invert=true
+
+	// Subrule #1: blocklist with invert=false
+	body.WriteByte(srsRuleTypeDefault)
+	body.WriteByte(srsItemAdGuardDomain)
+	if err := writeSRSDomainMatcher(&body, blockDM); err != nil {
+		t.Fatalf("write blocklist adguard matcher: %v", err)
+	}
+	body.WriteByte(srsItemFinal)
+	body.WriteByte(0) // invert=false
+
+	body.WriteByte(0) // logical invert=false
+
+	rawSRS := buildTestSRSBinary(t, 2, body.Bytes())
+	rules, fmtUsed, err := parseRuleSetBytes(rawSRS, "")
+	if err != nil {
+		t.Fatalf("parseRuleSetBytes(adguard SRS) failed: %v", err)
+	}
+	if fmtUsed != "srs" || len(rules) != 1 {
+		t.Fatalf("unexpected parse result: fmt=%q len=%d", fmtUsed, len(rules))
+	}
+
+	rm := newRuleManager()
+	rm.snapshot.Store(&ruleSnapshot{
+		sets: []*compiledRuleSet{{
+			cfg:       RuleSetConfig{Name: "anti-ad", Action: RuleActionBlock},
+			actualFmt: fmtUsed,
+			rules:     rules,
+			loaded:    true,
+		}},
+	})
+
+	if st := rm.Statuses(); len(st) != 1 || st[0].RuleCount != 7 {
+		t.Fatalf("expected RuleCount=7 (2 whitelist + 5 blocklist), got %+v", st)
+	}
+
+	// Blocklist & wildcard matches (not whitelisted)
+	for _, host := range []string{
+		"doubleclick.net",
+		"sub.doubleclick.net",
+		"admob.com",
+		"sub.admob.co.jp",
+		"adservice.google.com",
+		"adservices.example.com",
+		"track.se.360.cn",
+	} {
+		if act, name, ok := rm.Match(host, 443, "tcp"); !ok || act != RuleActionBlock || name != "anti-ad" {
+			t.Errorf("expected %q to be blocked, got ok=%v act=%q name=%q", host, ok, act, name)
+		}
+	}
+
+	// Whitelisted exceptions must NOT match
+	for _, allow := range []string{
+		"ads.finance",
+		"sub.ads.finance",
+		"profile.se.360.cn",
+		"profile123.se.360.cn",
+	} {
+		if _, _, ok := rm.Match(allow, 443, "tcp"); ok {
+			t.Errorf("expected whitelisted host %q NOT to be blocked", allow)
+		}
+	}
+
+	// Unrelated domains & IP literals must NOT match
+	for _, miss := range []string{
+		"badadmob.com",
+		"notadservice.com",
+		"www.google.com",
+		"1.2.3.4",
+	} {
+		if _, _, ok := rm.Match(miss, 443, "tcp"); ok {
+			t.Errorf("expected host %q NOT to match", miss)
+		}
+	}
+}
+
+type trackedParentProxy struct {
+	server string
+	calls  atomic.Int32
+	fail   bool
+}
+
+func (p *trackedParentProxy) connect(url *URL) (net.Conn, error) {
+	p.calls.Add(1)
+	if p.fail {
+		return nil, errors.New("parent connect failed: " + p.server)
+	}
+	c1, c2 := net.Pipe()
+	go func() {
+		_ = c2.Close()
+	}()
+	return c1, nil
+}
+func (p *trackedParentProxy) getServer() string { return p.server }
+func (p *trackedParentProxy) genConfig() string { return "proxy = socks5://" + p.server }
+
+func TestRuleSetNamedProxyRoutingAndNoFallback(t *testing.T) {
+	origParent := parentProxy
+	origConfig := config
+	origDirect := directDialer
+	origSiteStat := siteStat
+	origRM := ruleManager
+	defer func() {
+		parentProxy = origParent
+		config = origConfig
+		directDialer = origDirect
+		siteStat = origSiteStat
+		ruleManager = origRM
+		namedParentProxies.reset()
+	}()
+
+	initConfig("")
+	siteStat = newSiteStat()
+	siteStat.load("")
+	namedParentProxies.reset()
+
+	var directCalls atomic.Int32
+	directDialer = func(url *URL, siteInfo *VisitCnt) (net.Conn, error) {
+		directCalls.Add(1)
+		return nil, errors.New("unexpected direct fallback")
+	}
+
+	dir := t.TempDir()
+	f0 := filepath.Join(dir, "p0.json")
+	f1 := filepath.Join(dir, "p1.json")
+	f2 := filepath.Join(dir, "p2.json")
+	f3 := filepath.Join(dir, "p3.json")
+	_ = os.WriteFile(f0, []byte(`{"version":2,"rules":[{"domain_suffix":"zero.test"}]}`), 0644)
+	_ = os.WriteFile(f1, []byte(`{"version":2,"rules":[{"domain_suffix":"one.test"}]}`), 0644)
+	_ = os.WriteFile(f2, []byte(`{"version":2,"rules":[{"domain_suffix":"two.test"}]}`), 0644)
+	_ = os.WriteFile(f3, []byte(`{"version":2,"rules":[{"domain_suffix":"three.test"}]}`), 0644)
+
+	rm := newRuleManager()
+	rm.LoadInitial([]RuleSetConfig{
+		{Name: "r0", Action: "proxy", Format: "json", Source: f0},
+		{Name: "r1", Action: "proxy1", Format: "json", Source: f1},
+		{Name: "r2", Action: "proxy2", Format: "json", Source: f2},
+		{Name: "r3", Action: "proxy3", Format: "json", Source: f3},
+	}, "")
+	ruleManager = rm
+
+	// Mode 1: explicit named proxies (proxy1, proxy2) + backup pool (proxy = A, proxy = B)
+	pA := &trackedParentProxy{server: "10.0.0.1:1080", fail: true}
+	pB := &trackedParentProxy{server: "10.0.0.1:1089", fail: false}
+	p1 := &trackedParentProxy{server: "10.0.0.2:1081", fail: false}
+	p2 := &trackedParentProxy{server: "10.0.0.3:1082", fail: true}
+
+	bp := &backupParentPool{}
+	bp.add(pA)
+	bp.add(pB)
+	parentProxy = bp
+	if err := namedParentProxies.add("proxy1", 1, p1); err != nil {
+		t.Fatalf("add proxy1: %v", err)
+	}
+	if err := namedParentProxies.add("proxy2", 2, p2); err != nil {
+		t.Fatalf("add proxy2: %v", err)
+	}
+
+	// ruleSet = proxy1 routes ONLY to p1
+	u1, _ := ParseRequestURI("https://sub.one.test:443/")
+	c, err := routeConnectWithMeta(u1, siteStat.GetVisitCnt(u1), "CONNECT", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("expected proxy1 route to succeed, got: %v", err)
+	}
+	c.Close()
+	if p1.calls.Load() != 1 || pA.calls.Load() != 0 || pB.calls.Load() != 0 || p2.calls.Load() != 0 || directCalls.Load() != 0 {
+		t.Fatalf("unexpected call counts for proxy1: pA=%d pB=%d p1=%d p2=%d direct=%d",
+			pA.calls.Load(), pB.calls.Load(), p1.calls.Load(), p2.calls.Load(), directCalls.Load())
+	}
+
+	// ruleSet = proxy2 fails -> strictly NO fallback to pA, pB, p1, or direct
+	u2, _ := ParseRequestURI("https://sub.two.test:443/")
+	if _, err := routeConnectWithMeta(u2, siteStat.GetVisitCnt(u2), "CONNECT", "127.0.0.1"); err == nil {
+		t.Fatal("expected proxy2 route to fail with no fallback")
+	}
+	if p2.calls.Load() != 1 || pA.calls.Load() != 0 || pB.calls.Load() != 0 || p1.calls.Load() != 1 || directCalls.Load() != 0 {
+		t.Fatalf("unexpected fallback calls on proxy2 failure: pA=%d pB=%d p1=%d p2=%d direct=%d",
+			pA.calls.Load(), pB.calls.Load(), p1.calls.Load(), p2.calls.Load(), directCalls.Load())
+	}
+
+	// ruleSet = proxy fails on pA -> strictly NO fallback to pB (index 1) or direct!
+	u0, _ := ParseRequestURI("https://sub.zero.test:443/")
+	if _, err := routeConnectWithMeta(u0, siteStat.GetVisitCnt(u0), "CONNECT", "127.0.0.1"); err == nil {
+		t.Fatal("expected ruleSet proxy failure not to fall back to pB or direct")
+	}
+	if pA.calls.Load() != 1 || pB.calls.Load() != 0 || directCalls.Load() != 0 {
+		t.Fatalf("unexpected fallback calls on ruleSet proxy failure: pA=%d pB=%d direct=%d",
+			pA.calls.Load(), pB.calls.Load(), directCalls.Load())
+	}
+
+	// Unconfigured proxy3 -> fails cleanly with NO fallback
+	u3, _ := ParseRequestURI("https://sub.three.test:443/")
+	if _, err := routeConnectWithMeta(u3, siteStat.GetVisitCnt(u3), "CONNECT", "127.0.0.1"); err == nil {
+		t.Fatal("expected unconfigured proxy3 to fail")
+	}
+	if directCalls.Load() != 0 {
+		t.Fatalf("expected 0 direct calls, got %d", directCalls.Load())
+	}
+
+	// Mode 2: positional fallback when proxy1 is NOT explicitly defined (multiple proxy = ... lines)
+	namedParentProxies.reset()
+	pB.calls.Store(0)
+	c, err = routeConnectWithMeta(u1, siteStat.GetVisitCnt(u1), "CONNECT", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("expected positional proxy1 -> bp.parent[1] to succeed: %v", err)
+	}
+	c.Close()
+	if pB.calls.Load() != 1 {
+		t.Fatalf("expected positional proxy1 call count 1, got %d", pB.calls.Load())
 	}
 }

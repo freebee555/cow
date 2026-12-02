@@ -401,6 +401,13 @@
         const row = document.createElement('div');
         row.className = 'parent-item';
         const left = document.createElement('div');
+        if (p.name) {
+          const badge = document.createElement('span');
+          badge.className = 'pill act-proxy';
+          badge.style.marginRight = '8px';
+          badge.textContent = p.name;
+          left.appendChild(badge);
+        }
         const srv = document.createElement('span');
         srv.className = 'mono';
         srv.textContent = p.server;
@@ -413,7 +420,12 @@
         left.appendChild(meta);
 
         row.appendChild(left);
-        if (p.preferred) {
+        if (p.named) {
+          const tag = document.createElement('span');
+          tag.className = 'pill pill-info';
+          tag.textContent = '分流专用';
+          row.appendChild(tag);
+        } else if (p.preferred) {
           const tag = document.createElement('span');
           tag.className = 'pill pill-ok';
           tag.textContent = '当前首选';
@@ -490,12 +502,13 @@
         const tdName = document.createElement('td'); tdName.className = 'mono'; tdName.textContent = rs.name;
         const tdAct = document.createElement('td');
         const b = document.createElement('span');
-        b.className = 'pill ' + (actBadge[rs.action] || 'pill-info');
-        b.textContent = actText[rs.action] || rs.action;
+        const isNamedProxy = /^proxy[1-9]\d*$/.test(rs.action || '');
+        b.className = 'pill ' + (isNamedProxy ? 'act-proxy' : (actBadge[rs.action] || 'pill-info'));
+        b.textContent = isNamedProxy ? ('代理 (' + rs.action + ')') : (actText[rs.action] || rs.action);
         tdAct.appendChild(b);
         const tdFmt = document.createElement('td'); tdFmt.className = 'mono'; tdFmt.textContent = (rs.format || 'auto').toUpperCase() + (rs.remote ? ' · 在线' : ' · 本地');
         const tdSrc = document.createElement('td'); tdSrc.className = 'mono muted'; tdSrc.textContent = rs.source;
-        const tdCnt = document.createElement('td'); tdCnt.className = 'mono'; tdCnt.textContent = String(rs.ruleCount || 0);
+        const tdCnt = document.createElement('td'); tdCnt.className = 'mono'; tdCnt.textContent = Number(rs.ruleCount || 0).toLocaleString();
         const tdTime = document.createElement('td'); tdTime.className = 'mono muted';
         tdTime.textContent = rs.lastUpdated ? rs.lastUpdated.replace('T', ' ').replace(/Z|[+-]\d{2}:\d{2}$/, '') : '-';
         const tdSt = document.createElement('td');

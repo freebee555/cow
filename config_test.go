@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -207,5 +209,80 @@ func TestParseRuleSetConfig(t *testing.T) {
 	}
 	if config.RuleCacheDir != "/tmp/cow/custom-rules" {
 		t.Fatalf("RuleCacheDir = %q", config.RuleCacheDir)
+	}
+}
+
+func TestParseNamedProxyAndRuleSetConfig(t *testing.T) {
+	origConfig := config
+	origListen := listenProxy
+	origParent := parentProxy
+	defer func() {
+		config = origConfig
+		listenProxy = origListen
+		parentProxy = origParent
+		namedParentProxies.reset()
+	}()
+
+	for _, tc := range []struct {
+		in       string
+		wantName string
+		wantIdx  int
+		wantOK   bool
+	}{
+		{"proxy", "proxy", 0, true},
+		{"PROXY", "proxy", 0, true},
+		{"proxy1", "proxy1", 1, true},
+		{"Proxy2", "proxy2", 2, true},
+		{"proxy10", "proxy10", 10, true},
+		{"proxy0", "", 0, false},
+		{"proxy01", "", 0, false},
+		{"proxy-1", "", 0, false},
+		{"proxyx", "", 0, false},
+	} {
+		name, idx, ok := parseProxyName(tc.in)
+		if name != tc.wantName || idx != tc.wantIdx || ok != tc.wantOK {
+			t.Fatalf("parseProxyName(%q) = (%q, %d, %v), want (%q, %d, %v)", tc.in, name, idx, ok, tc.wantName, tc.wantIdx, tc.wantOK)
+		}
+	}
+
+	dir := t.TempDir()
+	rcPath := filepath.Join(dir, "rc")
+	rcContent := `
+listen = http://127.0.0.1:7777
+proxy = socks5://127.0.0.1:1080
+proxy1 = socks5://127.0.0.1:1081
+proxy2 = socks5://user:p@ss@127.0.0.1:1082
+ruleSet = proxy https://example.com/a.srs
+ruleSet = proxy1 https://example.com/b.srs
+ruleSet = proxy2 https://example.com/c.json
+`
+	if err := os.WriteFile(rcPath, []byte(rcContent), 0644); err != nil {
+		t.Fatalf("write rc: %v", err)
+	}
+
+	initConfig(rcPath)
+	listenProxy = nil
+	parentProxy = &backupParentPool{}
+	namedParentProxies.reset()
+
+	parseConfig(rcPath, &Config{})
+
+	bp, ok := parentProxy.(*backupParentPool)
+	if !ok || len(bp.parent) != 1 || bp.parent[0].getServer() != "127.0.0.1:1080" {
+		t.Fatalf("unexpected default parent pool: %+v", bp)
+	}
+	if p1 := namedParentProxies.get("proxy1"); p1 == nil || p1.getServer() != "127.0.0.1:1081" {
+		t.Fatalf("unexpected proxy1: %+v", p1)
+	}
+	if p2 := namedParentProxies.get("proxy2"); p2 == nil || p2.getServer() != "127.0.0.1:1082" {
+		t.Fatalf("unexpected proxy2: %+v", p2)
+	} else if sp, ok := p2.ParentProxy.(*socksParent); !ok || sp.name != "proxy2" || sp.user != "user" || sp.passwd != "p@ss" {
+		t.Fatalf("unexpected proxy2 socks details: %+v", sp)
+	}
+	if len(config.RuleSets) != 3 ||
+		config.RuleSets[0].Action != "proxy" ||
+		config.RuleSets[1].Action != "proxy1" ||
+		config.RuleSets[2].Action != "proxy2" {
+		t.Fatalf("unexpected parsed ruleSets: %+v", config.RuleSets)
 	}
 }

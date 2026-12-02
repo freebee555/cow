@@ -150,7 +150,7 @@ func connUpstreamLabel(c net.Conn) string {
 		return "direct"
 	}
 	if sc, ok := c.(socksConn); ok && sc.parent != nil {
-		return sc.parent.server
+		return socksParentLabel(sc.parent)
 	}
 	return fmt.Sprint(c)
 }
@@ -177,8 +177,9 @@ const (
 var errBlockedByRule = errors.New("blocked by custom ruleset")
 
 type routeDecision struct {
-	mode   routeMode
-	reason string
+	mode      routeMode
+	reason    string
+	proxyName string
 }
 
 // decideInitialRouteForURL computes the shared Option B routing policy for both
@@ -198,13 +199,13 @@ func decideInitialRouteForURL(url *URL, siteInfo *VisitCnt, hasParent bool, netw
 		port := parsePortOrZero(url.Port)
 		if act, name, matched := ruleManager.Match(url.Host, port, network); matched {
 			reason := "ruleset:" + name
-			switch act {
-			case RuleActionBlock:
+			switch {
+			case act == RuleActionBlock:
 				return routeDecision{mode: routeBlock, reason: reason}
-			case RuleActionDirect:
+			case act == RuleActionDirect:
 				return routeDecision{mode: routeDirect, reason: reason}
-			case RuleActionProxy:
-				return routeDecision{mode: routeProxyOnly, reason: reason}
+			case isProxyRuleAction(act):
+				return routeDecision{mode: routeProxyOnly, reason: reason, proxyName: string(act)}
 			}
 		}
 	}
@@ -279,6 +280,9 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 		} else {
 			action = "proxy"
 		}
+		if decision.proxyName != "" {
+			return connectRuleProxy(decision.proxyName, url)
+		}
 		return parentProxy.connect(url)
 	case routeProxyWithDirectFallback:
 		reason = decision.reason
@@ -332,6 +336,12 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 }
 
 func genRouteErrMsg(r *Request, siteInfo *VisitCnt) template.HTML {
+	if r != nil && r.URL != nil {
+		decision := decideInitialRouteForURL(r.URL, siteInfo, !parentProxy.empty(), "tcp")
+		if decision.mode == routeProxyOnly && decision.proxyName != "" {
+			return genErrMsg(r, nil, fmt.Sprintf("Parent proxy (%s) connection failed, matched by %s.", decision.proxyName, decision.reason))
+		}
+	}
 	if config.AlwaysProxy {
 		return genErrMsg(r, nil, "Parent proxy connection failed, always use parent proxy.")
 	}

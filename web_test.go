@@ -288,4 +288,26 @@ func TestWebAPIOverridesAndParentSelection(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"events":[]`) {
 		t.Fatalf("GET /api/events after clear = %d %s", rec.Code, rec.Body.String())
 	}
+
+	// 8. Named parent proxy appears in /api/status alongside default pool parents
+	namedParentProxies.reset()
+	defer namedParentProxies.reset()
+	if err := namedParentProxies.add("proxy1", 1, &socksParent{name: "proxy1", server: "127.0.0.1:1089"}); err != nil {
+		t.Fatalf("add named parent: %v", err)
+	}
+	rec = doReq(http.MethodGet, "/api/status", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status (named parent) = %d", rec.Code)
+	}
+	var stNamed webStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &stNamed); err != nil {
+		t.Fatalf("unmarshal status (named parent): %v", err)
+	}
+	if len(stNamed.Parents) != 3 {
+		t.Fatalf("expected 3 parents (2 pool + 1 named), got %d: %+v", len(stNamed.Parents), stNamed.Parents)
+	}
+	lastP := stNamed.Parents[2]
+	if lastP.Name != "proxy1" || !lastP.Named || lastP.Server != "127.0.0.1:1089" || lastP.Index != -1 {
+		t.Fatalf("unexpected named parent status: %+v", lastP)
+	}
 }

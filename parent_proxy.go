@@ -7,8 +7,10 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -43,7 +45,7 @@ func initParentPool() {
 	if debug {
 		printParentProxy(backPool.parent)
 	}
-	if len(backPool.parent) == 0 {
+	if len(backPool.parent) == 0 && namedParentProxies.empty() {
 		info.Println("no parent proxy server")
 		return
 	}
@@ -57,11 +59,27 @@ func printParentProxy(parent []ParentWithFail) {
 			debug.Println("\tsocks parent: ", pc.server)
 		}
 	}
+	for _, st := range namedParentProxies.statuses() {
+		debug.Printf("\tnamed socks parent %s: %s\n", st.Name, st.Server)
+	}
 }
 
 type ParentWithFail struct {
 	ParentProxy
 	fail atomic.Int32
+}
+
+func (parent *ParentWithFail) recordFailure() {
+	const maxFailCnt = 30
+	if networkBad() {
+		return
+	}
+	for {
+		cur := parent.fail.Load()
+		if cur >= maxFailCnt || parent.fail.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
 }
 
 // Backup load balance strategy:
@@ -73,9 +91,11 @@ type backupParentPool struct {
 
 type ParentStatus struct {
 	Index     int    `json:"index"`
+	Name      string `json:"name,omitempty"`
 	Server    string `json:"server"`
 	FailCount int32  `json:"failCount"`
 	Preferred bool   `json:"preferred"`
+	Named     bool   `json:"named,omitempty"`
 }
 
 func (pp *backupParentPool) empty() bool {
@@ -98,14 +118,193 @@ func (pp *backupParentPool) statuses() []ParentStatus {
 	pref := int(pp.preferred.Load())
 	res := make([]ParentStatus, len(pp.parent))
 	for i := range pp.parent {
+		name := "proxy"
+		if i > 0 {
+			name = fmt.Sprintf("proxy%d", i)
+		}
 		res[i] = ParentStatus{
 			Index:     i,
+			Name:      name,
 			Server:    pp.parent[i].getServer(),
 			FailCount: pp.parent[i].fail.Load(),
 			Preferred: i == pref,
 		}
 	}
 	return res
+}
+
+type namedParentEntry struct {
+	name   string
+	order  int
+	parent *ParentWithFail
+}
+
+type namedParentStore struct {
+	mu      sync.RWMutex
+	byName  map[string]*namedParentEntry
+	ordered []*namedParentEntry
+}
+
+func newNamedParentStore() *namedParentStore {
+	return &namedParentStore{
+		byName: make(map[string]*namedParentEntry),
+	}
+}
+
+var namedParentProxies = newNamedParentStore()
+
+func (s *namedParentStore) reset() {
+	s.mu.Lock()
+	s.byName = make(map[string]*namedParentEntry)
+	s.ordered = nil
+	s.mu.Unlock()
+}
+
+func (s *namedParentStore) empty() bool {
+	s.mu.RLock()
+	empty := len(s.ordered) == 0
+	s.mu.RUnlock()
+	return empty
+}
+
+func (s *namedParentStore) add(name string, order int, p ParentProxy) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.byName == nil {
+		s.byName = make(map[string]*namedParentEntry)
+	}
+	if _, exists := s.byName[name]; exists {
+		return fmt.Errorf("duplicate parent proxy %q", name)
+	}
+	entry := &namedParentEntry{
+		name:   name,
+		order:  order,
+		parent: &ParentWithFail{ParentProxy: p},
+	}
+	s.byName[name] = entry
+	s.ordered = append(s.ordered, entry)
+	sort.Slice(s.ordered, func(i, j int) bool {
+		if s.ordered[i].order != s.ordered[j].order {
+			return s.ordered[i].order < s.ordered[j].order
+		}
+		return s.ordered[i].name < s.ordered[j].name
+	})
+	return nil
+}
+
+func (s *namedParentStore) get(name string) *ParentWithFail {
+	s.mu.RLock()
+	entry := s.byName[name]
+	s.mu.RUnlock()
+	if entry == nil {
+		return nil
+	}
+	return entry.parent
+}
+
+func (s *namedParentStore) resetFailures() {
+	s.mu.RLock()
+	for _, entry := range s.ordered {
+		entry.parent.fail.Store(0)
+	}
+	s.mu.RUnlock()
+}
+
+func (s *namedParentStore) statuses() []ParentStatus {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.ordered) == 0 {
+		return nil
+	}
+	res := make([]ParentStatus, len(s.ordered))
+	for i, entry := range s.ordered {
+		res[i] = ParentStatus{
+			Index:     -1,
+			Name:      entry.name,
+			Server:    entry.parent.getServer(),
+			FailCount: entry.parent.fail.Load(),
+			Named:     true,
+		}
+	}
+	return res
+}
+
+func resolveRuleProxy(proxyName string) (*ParentWithFail, error) {
+	if proxyName == "" {
+		proxyName = string(RuleActionProxy)
+	}
+	normName, idx, ok := parseProxyName(proxyName)
+	if !ok {
+		return nil, fmt.Errorf("invalid proxy name %q", proxyName)
+	}
+	if idx == 0 {
+		bp, ok := parentProxy.(*backupParentPool)
+		if !ok || len(bp.parent) == 0 {
+			return nil, errors.New("no parent proxy")
+		}
+		return &bp.parent[0], nil
+	}
+	if pwf := namedParentProxies.get(normName); pwf != nil {
+		return pwf, nil
+	}
+	if bp, ok := parentProxy.(*backupParentPool); ok && idx < len(bp.parent) {
+		return &bp.parent[idx], nil
+	}
+	return nil, fmt.Errorf("parent proxy %s not configured", normName)
+}
+
+func hasRuleProxy(proxyName string) bool {
+	if proxyName == "" || proxyName == string(RuleActionProxy) {
+		return parentProxy != nil && !parentProxy.empty()
+	}
+	_, err := resolveRuleProxy(proxyName)
+	return err == nil
+}
+
+// connectRuleProxy dials strictly through the target ruleSet proxy without
+// falling back to direct or to any other parent proxy on failure.
+func connectRuleProxy(proxyName string, url *URL) (net.Conn, error) {
+	if proxyName == "" || proxyName == string(RuleActionProxy) {
+		if _, ok := parentProxy.(*backupParentPool); !ok {
+			if parentProxy == nil || parentProxy.empty() {
+				return nil, errors.New("no parent proxy")
+			}
+			return parentProxy.connect(url)
+		}
+	}
+	pwf, err := resolveRuleProxy(proxyName)
+	if err != nil {
+		return nil, err
+	}
+	return pwf.connect(url)
+}
+
+// associateRuleProxyUDP initiates a SOCKS5 UDP association strictly through
+// the target ruleSet proxy without fallback.
+func associateRuleProxyUDP(proxyName string) (*socksUDPAssoc, error) {
+	if proxyName == "" || proxyName == string(RuleActionProxy) {
+		if _, ok := parentProxy.(*backupParentPool); !ok {
+			if parentProxy == nil || parentProxy.empty() {
+				return nil, errors.New("no parent proxy")
+			}
+			return parentProxy.associateUDP()
+		}
+	}
+	pwf, err := resolveRuleProxy(proxyName)
+	if err != nil {
+		return nil, err
+	}
+	sp, ok := pwf.ParentProxy.(*socksParent)
+	if !ok {
+		return nil, fmt.Errorf("parent proxy %s does not support UDP associate", proxyName)
+	}
+	assoc, err := sp.associateUDP()
+	if err != nil {
+		pwf.recordFailure()
+		return nil, err
+	}
+	pwf.fail.Store(0)
+	return assoc, nil
 }
 
 func (pp *backupParentPool) setPreferred(idx int) error {
@@ -124,17 +323,9 @@ func (pp *backupParentPool) resetFailures() {
 }
 
 func (parent *ParentWithFail) connect(url *URL) (srvconn net.Conn, err error) {
-	const maxFailCnt = 30
 	srvconn, err = parent.ParentProxy.connect(url)
 	if err != nil {
-		if !networkBad() {
-			for {
-				cur := parent.fail.Load()
-				if cur >= maxFailCnt || parent.fail.CompareAndSwap(cur, cur+1) {
-					break
-				}
-			}
-		}
+		parent.recordFailure()
 		return
 	}
 	parent.fail.Store(0)
@@ -203,14 +394,7 @@ func (pp *backupParentPool) associateUDP() (*socksUDPAssoc, error) {
 			return assoc, nil
 		}
 		lastErr = err
-		if !networkBad() {
-			for {
-				cur := parent.fail.Load()
-				if cur >= 30 || parent.fail.CompareAndSwap(cur, cur+1) {
-					break
-				}
-			}
-		}
+		parent.recordFailure()
 	}
 	for _, skippedId := range skipped {
 		parent := &pp.parent[skippedId]
@@ -254,9 +438,20 @@ var (
 
 // socks5 parent proxy
 type socksParent struct {
+	name   string
 	server string
 	user   string
 	passwd string
+}
+
+func socksParentLabel(sp *socksParent) string {
+	if sp == nil {
+		return ""
+	}
+	if sp.name != "" {
+		return sp.name + " (" + sp.server + ")"
+	}
+	return sp.server
 }
 
 type socksConn struct {

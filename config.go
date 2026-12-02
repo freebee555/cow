@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	version               = "1.0"
+	version               = "1.1"
 	defaultListenAddr     = "127.0.0.1:7777"
 	defaultEstimateTarget = "connect.rom.miui.com/generate_204"
 	defaultRaceDelay      = 500 * time.Millisecond
@@ -281,10 +281,7 @@ func isUserPasswdValid(val string) bool {
 	return true
 }
 
-// proxyParser provides functions to parse different types of parent proxy
-type proxyParser struct{}
-
-func (p proxyParser) ProxySocks5(val string) {
+func parseSocks5Parent(val string) *socksParent {
 	var user, passwd, addr string
 	if idx := strings.LastIndex(val, "@"); idx != -1 {
 		creds := val[:idx]
@@ -304,9 +301,38 @@ func (p proxyParser) ProxySocks5(val string) {
 		Fatal("parent socks server", err)
 	}
 	if user != "" {
-		parentProxy.add(newSocksParentWithAuth(addr, user, passwd))
-	} else {
-		parentProxy.add(newSocksParent(addr))
+		return newSocksParentWithAuth(addr, user, passwd)
+	}
+	return newSocksParent(addr)
+}
+
+func parseSocks5ProxyURL(val string) *socksParent {
+	arr := strings.Split(val, "://")
+	if len(arr) != 2 || arr[0] == "" {
+		Fatal("proxy has no protocol specified:", val)
+	}
+	if strings.ToLower(arr[0]) != "socks5" {
+		Fatalf("no such protocol %q\n", arr[0])
+	}
+	return parseSocks5Parent(arr[1])
+}
+
+// proxyParser provides functions to parse different types of parent proxy
+type proxyParser struct{}
+
+func (p proxyParser) ProxySocks5(val string) {
+	parentProxy.add(parseSocks5Parent(val))
+}
+
+func (p configParser) ParseNamedProxy(name, val string) {
+	normName, idx, ok := parseProxyName(name)
+	if !ok || idx < 1 {
+		Fatalf("invalid named proxy option %q\n", name)
+	}
+	sp := parseSocks5ProxyURL(val)
+	sp.name = normName
+	if err := namedParentProxies.add(normName, idx, sp); err != nil {
+		Fatal(err)
 	}
 }
 
@@ -588,15 +614,48 @@ func (p configParser) ParseEstimateTarget(val string) {
 	config.EstimateTarget = val
 }
 
+// parseProxyName parses "proxy" (index 0) and "proxy1", "proxy2", ... (index >= 1).
+// Returns canonical lowercase name, index, and whether it is a valid proxy identifier.
+func parseProxyName(s string) (string, int, bool) {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if lower == string(RuleActionProxy) {
+		return lower, 0, true
+	}
+	if !strings.HasPrefix(lower, "proxy") {
+		return "", 0, false
+	}
+	suffix := lower[len("proxy"):]
+	if suffix == "" || suffix[0] < '1' || suffix[0] > '9' {
+		return "", 0, false
+	}
+	for i := 1; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return "", 0, false
+		}
+	}
+	idx, err := strconv.Atoi(suffix)
+	if err != nil || idx < 1 {
+		return "", 0, false
+	}
+	return fmt.Sprintf("proxy%d", idx), idx, true
+}
+
+func isProxyRuleAction(act RuleAction) bool {
+	_, _, ok := parseProxyName(string(act))
+	return ok
+}
+
 func parseRuleAction(s string) (RuleAction, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
+	trimmed := strings.ToLower(strings.TrimSpace(s))
+	switch trimmed {
 	case string(RuleActionDirect):
 		return RuleActionDirect, true
-	case string(RuleActionProxy):
-		return RuleActionProxy, true
 	case string(RuleActionBlock):
 		return RuleActionBlock, true
 	default:
+		if normName, _, ok := parseProxyName(trimmed); ok {
+			return RuleAction(normName), true
+		}
 		return "", false
 	}
 }
@@ -663,11 +722,11 @@ func deriveRuleSetName(src string, existing []RuleSetConfig) string {
 func (p configParser) ParseRuleSet(val string) {
 	fields := strings.Fields(val)
 	if len(fields) < 2 || len(fields) > 3 {
-		Fatalf("ruleSet syntax wrong %q, expected: <direct|proxy|block> <url-or-path> [json|srs]\n", val)
+		Fatalf("ruleSet syntax wrong %q, expected: <direct|proxy|proxy1|...|block> <url-or-path> [json|srs]\n", val)
 	}
 	action, ok := parseRuleAction(fields[0])
 	if !ok {
-		Fatalf("ruleSet action %q invalid, expected direct, proxy, or block\n", fields[0])
+		Fatalf("ruleSet action %q invalid, expected direct, block, or proxy/proxyN\n", fields[0])
 	}
 	src := fields[1]
 	lowerSrc := strings.ToLower(src)
@@ -757,6 +816,14 @@ func parseConfig(rc string, override *Config) {
 		key, val := strings.TrimSpace(v[0]), strings.TrimSpace(v[1])
 		if key == "" {
 			Fatal("empty option key on line", n)
+		}
+
+		if normKey, idx, ok := parseProxyName(key); ok && idx >= 1 {
+			if val == "" {
+				Fatalf("empty %s, please comment or remove unused option\n", key)
+			}
+			(configParser{}).ParseNamedProxy(normKey, val)
+			continue
 		}
 
 		methodName := "Parse" + strings.ToUpper(key[0:1]) + key[1:]
@@ -886,5 +953,10 @@ func checkConfig() {
 	}
 	if config.WebAuth != "" && !isUserPasswdValid(config.WebAuth) {
 		Fatal("webAuth syntax wrong, should be user:password")
+	}
+	for _, rs := range config.RuleSets {
+		if isProxyRuleAction(rs.Action) && !hasRuleProxy(string(rs.Action)) {
+			errl.Printf("warning: ruleSet %q references unconfigured proxy %q\n", rs.Name, rs.Action)
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"net/netip"
 	"regexp"
 	"sort"
@@ -16,8 +17,8 @@ import (
 )
 
 const (
-	srsPrefixLabel = byte(0x01)
-	srsRootLabel   = byte(0x02)
+	srsPrefixLabel = byte('\r')
+	srsRootLabel   = byte('\n')
 
 	srsRuleTypeDefault = byte(0x00)
 	srsRuleTypeLogical = byte(0x01)
@@ -192,6 +193,7 @@ type srsDomainMatcher struct {
 	labelBitmap []uint64
 	labels      []byte
 	nodeStarts  []uint32
+	hasWildcard bool
 }
 
 func buildSRSNodeStarts(labelBitmap []uint64, labelsLen int) []uint32 {
@@ -225,7 +227,7 @@ func readSRSDomainMatcher(sr *srsReader) (*srsDomainMatcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ver != 1 {
+	if ver != 0 && ver != 1 {
 		return nil, fmt.Errorf("unsupported domain matcher version: %d", ver)
 	}
 	leaves, err := sr.ReadUint64Slice()
@@ -245,6 +247,7 @@ func readSRSDomainMatcher(sr *srsReader) (*srsDomainMatcher, error) {
 		labelBitmap: labelBitmap,
 		labels:      labels,
 		nodeStarts:  buildSRSNodeStarts(labelBitmap, len(labels)),
+		hasWildcard: bytes.IndexByte(labels, '*') >= 0,
 	}, nil
 }
 
@@ -291,6 +294,18 @@ func (m *srsDomainMatcher) isLeaf(node int) bool {
 	return (m.leaves[node>>6] & (uint64(1) << uint(node&63))) != 0
 }
 
+// Len returns the number of compiled domain / domain_suffix keys stored in the trie.
+func (m *srsDomainMatcher) Len() int {
+	if m == nil {
+		return 0
+	}
+	n := 0
+	for _, w := range m.leaves {
+		n += bits.OnesCount64(w)
+	}
+	return n
+}
+
 func reverseASCIIBytes(s string) []byte {
 	b := make([]byte, len(s))
 	for i := 0; i < len(s); i++ {
@@ -308,10 +323,18 @@ func (m *srsDomainMatcher) Match(domain string) bool {
 		return false
 	}
 	rev := reverseASCIIBytes(domain)
+	if m.hasWildcard {
+		return m.matchWildcard(rev)
+	}
 	node := 0
 	for i := 0; i < len(rev); i++ {
 		if _, ok := m.findChild(node, srsPrefixLabel); ok {
 			return true
+		}
+		if i > 0 && rev[i-1] == '.' {
+			if _, ok := m.findChild(node, srsRootLabel); ok {
+				return true
+			}
 		}
 		if rev[i] == '.' {
 			if _, ok := m.findChild(node, srsRootLabel); ok {
@@ -329,6 +352,79 @@ func (m *srsDomainMatcher) Match(domain string) bool {
 	}
 	_, ok := m.findChild(node, srsRootLabel)
 	return ok
+}
+
+type wildcardState struct {
+	node int
+	idx  int
+}
+
+func (m *srsDomainMatcher) matchWildcard(rev []byte) bool {
+	steps := 0
+	var visited map[wildcardState]struct{}
+
+	var dfs func(node, idx int) bool
+	dfs = func(node, idx int) bool {
+		steps++
+		if steps > 64 {
+			if visited == nil {
+				visited = make(map[wildcardState]struct{}, 64)
+			}
+			st := wildcardState{node: node, idx: idx}
+			if _, seen := visited[st]; seen {
+				return false
+			}
+			visited[st] = struct{}{}
+		}
+
+		if idx == len(rev) {
+			if m.isLeaf(node) {
+				return true
+			}
+			if _, ok := m.findChild(node, srsRootLabel); ok {
+				return true
+			}
+			if _, ok := m.findChild(node, srsPrefixLabel); ok {
+				return true
+			}
+			if starNode, ok := m.findChild(node, '*'); ok {
+				if dfs(starNode, idx) {
+					return true
+				}
+			}
+			return false
+		}
+
+		if _, ok := m.findChild(node, srsPrefixLabel); ok {
+			return true
+		}
+		if idx > 0 && rev[idx-1] == '.' {
+			if _, ok := m.findChild(node, srsRootLabel); ok {
+				return true
+			}
+		}
+		if rev[idx] == '.' {
+			if _, ok := m.findChild(node, srsRootLabel); ok {
+				return true
+			}
+		}
+
+		if next, ok := m.findChild(node, rev[idx]); ok {
+			if dfs(next, idx+1) {
+				return true
+			}
+		}
+		if starNode, ok := m.findChild(node, '*'); ok {
+			for nextIdx := idx; nextIdx <= len(rev); nextIdx++ {
+				if dfs(starNode, nextIdx) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	return dfs(0, 0)
 }
 
 // buildSRSDomainMatcher compiles exact domains and domain suffixes into the
@@ -360,8 +456,7 @@ func buildSRSDomainMatcher(domains, suffixes []string) *srsDomainMatcher {
 		if strings.HasPrefix(s, ".") {
 			addKey(string(reverseASCIIBytes(string(srsPrefixLabel) + s)))
 		} else {
-			addKey(string(reverseASCIIBytes(s)))
-			addKey(string(reverseASCIIBytes(string(srsPrefixLabel) + "." + s)))
+			addKey(string(reverseASCIIBytes(string(srsRootLabel) + s)))
 		}
 	}
 
@@ -436,6 +531,7 @@ func buildSRSDomainMatcher(domains, suffixes []string) *srsDomainMatcher {
 		labelBitmap: labelBitmap,
 		labels:      labels,
 		nodeStarts:  buildSRSNodeStarts(labelBitmap, len(labels)),
+		hasWildcard: bytes.IndexByte(labels, '*') >= 0,
 	}
 }
 
@@ -447,7 +543,7 @@ func writeUvarint(w io.Writer, v uint64) error {
 }
 
 func writeSRSDomainMatcher(w io.Writer, m *srsDomainMatcher) error {
-	if _, err := w.Write([]byte{1}); err != nil {
+	if _, err := w.Write([]byte{0}); err != nil {
 		return err
 	}
 	if err := writeUvarint(w, uint64(len(m.leaves))); err != nil {
@@ -836,7 +932,14 @@ func readSRSDefaultRule(sr *srsReader) (compiledRule, error) {
 			}
 			r.hasUnsupported = true
 		case srsItemAdGuardDomain:
-			return compiledRule{}, errors.New("SRS adguard_domain item (0x10) is not supported; use domain/domain_suffix SRS or JSON")
+			m, err := readSRSDomainMatcher(sr)
+			if err != nil {
+				return compiledRule{}, err
+			}
+			r.adguardMatcher = m
+			if len(m.labels) > 0 || m.isLeaf(0) {
+				r.hasSupported = true
+			}
 		case srsItemNetworkType:
 			if _, err := sr.ReadUint8Slice(); err != nil {
 				return compiledRule{}, err
