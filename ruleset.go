@@ -43,6 +43,7 @@ type RuleSetStatus struct {
 	Source      string     `json:"source"`
 	Remote      bool       `json:"remote"`
 	RuleCount   int        `json:"ruleCount"`
+	HitCount    int64      `json:"hitCount"`
 	Loaded      bool       `json:"loaded"`
 	LastUpdated string     `json:"lastUpdated,omitempty"`
 	LastError   string     `json:"lastError,omitempty"`
@@ -452,6 +453,7 @@ type compiledRuleSet struct {
 	loaded      bool
 	lastUpdated time.Time
 	lastError   string
+	hits        atomic.Int64
 }
 
 func (r *compiledRule) entryCount() int {
@@ -507,6 +509,7 @@ func (cs *compiledRuleSet) status() RuleSetStatus {
 		Source:    cs.cfg.Source,
 		Remote:    cs.cfg.Remote,
 		RuleCount: cs.entryCount(),
+		HitCount:  cs.hits.Load(),
 		Loaded:    cs.loaded,
 		LastError: cs.lastError,
 	}
@@ -552,7 +555,7 @@ func normalizeTargetHost(host string) (domain string, ip netip.Addr, hasIP bool)
 	return h, netip.Addr{}, false
 }
 
-func (rm *RuleManager) Match(host string, port uint16, network string) (RuleAction, string, bool) {
+func (rm *RuleManager) matchInternal(host string, port uint16, network string, countHit bool) (RuleAction, string, bool) {
 	snap := rm.snapshot.Load()
 	if snap == nil || len(snap.sets) == 0 {
 		return "", "", false
@@ -561,10 +564,48 @@ func (rm *RuleManager) Match(host string, port uint16, network string) (RuleActi
 	netLower := strings.ToLower(network)
 	for _, set := range snap.sets {
 		if set.match(domain, ip, hasIP, port, netLower) {
+			if countHit {
+				set.hits.Add(1)
+			}
 			return set.cfg.Action, set.cfg.Name, true
 		}
 	}
 	return "", "", false
+}
+
+func (rm *RuleManager) Match(host string, port uint16, network string) (RuleAction, string, bool) {
+	return rm.matchInternal(host, port, network, true)
+}
+
+func (rm *RuleManager) MatchReadOnly(host string, port uint16, network string) (RuleAction, string, bool) {
+	return rm.matchInternal(host, port, network, false)
+}
+
+type RuleSetMatchDetail struct {
+	Name   string     `json:"name"`
+	Action RuleAction `json:"action"`
+	Winner bool       `json:"winner"`
+}
+
+// MatchAll inspects every loaded ruleSet in priority order without mutating hit counters.
+func (rm *RuleManager) MatchAll(host string, port uint16, network string) []RuleSetMatchDetail {
+	snap := rm.snapshot.Load()
+	if snap == nil || len(snap.sets) == 0 {
+		return nil
+	}
+	domain, ip, hasIP := normalizeTargetHost(host)
+	netLower := strings.ToLower(network)
+	var matches []RuleSetMatchDetail
+	for _, set := range snap.sets {
+		if set.match(domain, ip, hasIP, port, netLower) {
+			matches = append(matches, RuleSetMatchDetail{
+				Name:   set.cfg.Name,
+				Action: set.cfg.Action,
+				Winner: len(matches) == 0,
+			})
+		}
+	}
+	return matches
 }
 
 func (rm *RuleManager) Statuses() []RuleSetStatus {
@@ -718,7 +759,7 @@ func (rm *RuleManager) ReloadLocal() {
 }
 
 func cloneRuleSetEntry(cs *compiledRuleSet) *compiledRuleSet {
-	return &compiledRuleSet{
+	cloned := &compiledRuleSet{
 		cfg:         cs.cfg,
 		actualFmt:   cs.actualFmt,
 		rules:       cs.rules,
@@ -726,6 +767,8 @@ func cloneRuleSetEntry(cs *compiledRuleSet) *compiledRuleSet {
 		lastUpdated: cs.lastUpdated,
 		lastError:   cs.lastError,
 	}
+	cloned.hits.Store(cs.hits.Load())
+	return cloned
 }
 
 func (rm *RuleManager) updateOneRuleSet(ctx context.Context, cs *compiledRuleSet, includeRemote bool) {
@@ -749,6 +792,7 @@ func (rm *RuleManager) updateOneRuleSet(ctx context.Context, cs *compiledRuleSet
 	}
 	if fetchErr != nil {
 		cs.lastError = fetchErr.Error()
+		faultStore.Record("ruleset", cs.cfg.Name, cs.cfg.Source, fetchErr.Error())
 		errl.Printf("failed to update ruleSet %q: %v\n", cs.cfg.Name, fetchErr)
 		return
 	}
@@ -756,6 +800,7 @@ func (rm *RuleManager) updateOneRuleSet(ctx context.Context, cs *compiledRuleSet
 	rules, actualFmt, parseErr := parseRuleSetBytes(data, cs.cfg.Format)
 	if parseErr != nil {
 		cs.lastError = parseErr.Error()
+		faultStore.Record("ruleset", cs.cfg.Name, cs.cfg.Source, parseErr.Error())
 		errl.Printf("failed to parse updated ruleSet %q: %v\n", cs.cfg.Name, parseErr)
 		return
 	}
@@ -838,6 +883,11 @@ func (rm *RuleManager) updateAllLocked(ctx context.Context, includeRemote bool) 
 		} else if latest != nil && i < len(latest.sets) && !updated.cfg.Remote && includeRemote {
 			merged[i] = latest.sets[i]
 		} else {
+			if latest != nil && i < len(latest.sets) {
+				if curHits := latest.sets[i].hits.Load(); curHits > updated.hits.Load() {
+					updated.hits.Store(curHits)
+				}
+			}
 			merged[i] = updated
 		}
 	}

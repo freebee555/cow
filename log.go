@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	runtimeDebug "runtime/debug"
+	"strings"
 )
 
 type infoLogging bool
@@ -120,17 +121,37 @@ func (d responseLogging) Printf(format string, args ...interface{}) {
 }
 
 func Fatal(args ...interface{}) {
-	fmt.Println(args...)
+	msg := fmt.Sprintln(args...)
+	if fatalAsPanic {
+		panic(fatalPanicError{msg: strings.TrimSpace(msg)})
+	}
+	fmt.Print(msg)
 	os.Exit(1)
 }
 
 func Fatalf(format string, args ...interface{}) {
-	fmt.Printf(format, args...)
+	msg := fmt.Sprintf(format, args...)
+	if fatalAsPanic {
+		panic(fatalPanicError{msg: strings.TrimSpace(msg)})
+	}
+	fmt.Print(msg)
 	os.Exit(1)
 }
+
+type fatalPanicError struct {
+	msg string
+}
+
+func (e fatalPanicError) Error() string {
+	return e.msg
+}
+
+var fatalAsPanic bool
 
 func recoverGoroutine(label string) {
 	if r := recover(); r != nil {
 		errl.Printf("PANIC recovered in %s: %v\n%s\n", label, r, runtimeDebug.Stack())
+		faultStore.Record("panic", label, "", fmt.Sprintf("%v", r))
+		_ = faultStore.Flush()
 	}
 }

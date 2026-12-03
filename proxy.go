@@ -90,12 +90,35 @@ type serverConn struct {
 	bufRd          *bufio.Reader
 	hostPort       string
 	poolKey        string
+	upstreamKey    string
 	state          atomic.Int32
 	willCloseOn    time.Time
 	siteInfo       *VisitCnt
 	visited        atomic.Bool
 	clientSentTLS  atomic.Bool
 	tlsCertChecked atomic.Bool
+}
+
+func (sv *serverConn) Read(p []byte) (int, error) {
+	if sv.Conn == nil {
+		return 0, errors.New("serverConn closed or nil")
+	}
+	n, err := sv.Conn.Read(p)
+	if n > 0 {
+		trafficStats.Add(sv.upstreamKey, sv.isDirect(), 0, int64(n))
+	}
+	return n, err
+}
+
+func (sv *serverConn) Write(p []byte) (int, error) {
+	if sv.Conn == nil {
+		return 0, errors.New("serverConn closed or nil")
+	}
+	n, err := sv.Conn.Write(p)
+	if n > 0 {
+		trafficStats.Add(sv.upstreamKey, sv.isDirect(), int64(n), 0)
+	}
+	return n, err
 }
 
 func (sv *serverConn) getState() serverConnState {
@@ -633,6 +656,7 @@ func (c *clientConn) getServerConn(r *Request) (*serverConn, error) {
 	siteInfo := siteStat.GetVisitCnt(r.URL)
 	decision := decideInitialRouteForURL(r.URL, siteInfo, !parentProxy.empty(), "tcp")
 	if decision.mode == routeBlock {
+		trafficStats.IncBlocked()
 		proto := "HTTP"
 		if r.isConnect {
 			proto = "CONNECT"
@@ -714,12 +738,15 @@ func newServerConn(c net.Conn, hostPort string, siteInfo *VisitCnt) *serverConn 
 	if _, ok := c.(directConn); ok {
 		poolKey = hostPort + "|direct"
 	}
+	upstreamKey := connUpstreamLabel(c)
 	sv := &serverConn{
-		Conn:     c,
-		hostPort: hostPort,
-		poolKey:  poolKey,
-		siteInfo: siteInfo,
+		Conn:        c,
+		hostPort:    hostPort,
+		poolKey:     poolKey,
+		upstreamKey: upstreamKey,
+		siteInfo:    siteInfo,
 	}
+	trafficStats.IncConn(upstreamKey, sv.isDirect())
 	return sv
 }
 

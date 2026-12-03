@@ -323,6 +323,55 @@ func (ss *SiteStat) GetVisitCnt(url *URL) (vcnt *VisitCnt) {
 	return ss.create(url.Host)
 }
 
+// PeekVisitCnt returns existing VisitCnt for url (including user domain match)
+// without inserting a new entry into Vcnt. Used by read-only diagnostics.
+func (ss *SiteStat) PeekVisitCnt(url *URL) *VisitCnt {
+	if parentProxy.empty() || url == nil || url.Domain == "" {
+		return alwaysDirectVisitCnt
+	}
+	if vcnt := ss.get(url.Host); vcnt != nil {
+		return vcnt
+	}
+	if len(url.Domain) != len(url.Host) {
+		if dmcnt := ss.get(url.Domain); dmcnt != nil && dmcnt.userSpecified() {
+			return dmcnt
+		}
+	}
+	return newVisitCnt(0, 0)
+}
+
+func describeVisitCnt(vc *VisitCnt, now time.Time) string {
+	if vc == nil || vc == alwaysDirectVisitCnt {
+		if parentProxy.empty() {
+			return "no-parent (always-direct)"
+		}
+		return "local/direct (always-direct)"
+	}
+	vc.mu.RLock()
+	d := vc.Direct
+	b := vc.Blocked
+	blockedOn := vc.blockedOn
+	vc.mu.RUnlock()
+
+	switch {
+	case d == userCnt:
+		return "user-direct"
+	case b == userCnt:
+		return "user-blocked"
+	case !blockedOn.IsZero():
+		if rem := tmpBlockedTimeout - now.Sub(blockedOn); rem > 0 {
+			return fmt.Sprintf("temp-blocked (%ds remaining)", int(rem.Seconds())+1)
+		}
+	}
+	if d == 0 && b == 0 {
+		return "unknown (no history)"
+	}
+	if d >= b {
+		return fmt.Sprintf("learned-direct (direct=%d, blocked=%d)", d, b)
+	}
+	return fmt.Sprintf("learned-blocked (direct=%d, blocked=%d)", d, b)
+}
+
 func (ss *SiteStat) store(statPath string) (err error) {
 	now := time.Now()
 	savedSS := newSiteStat()

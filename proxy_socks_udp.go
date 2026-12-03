@@ -194,6 +194,8 @@ func handleSocksUDPAssociate(clientConn net.Conn, atyp byte) {
 	}
 
 	if !acquireSocksUDPSessionSlot() {
+		runtimeHealth.IncUDPDrop()
+		faultStore.Record("socks-udp", remoteHost(clientConn.RemoteAddr()), "", fmt.Sprintf("active sessions reached limit (%d)", maxSocksUDPSessions))
 		errl.Printf("socks5 udp associate rejected: active sessions reached limit (%d)\n", maxSocksUDPSessions)
 		sendSocksReply(clientConn, 0x01)
 		return
@@ -942,8 +944,12 @@ func (s *socksUDPSession) pumpDirectReplies(pc net.PacketConn) {
 		if err != nil {
 			continue
 		}
+		trafficStats.Add("direct", true, 0, int64(n))
 		s.touch()
-		_, _ = s.clientUDP.WriteTo(pkt, cliAddr)
+		if _, werr := s.clientUDP.WriteTo(pkt, cliAddr); werr != nil {
+			runtimeHealth.IncUDPReplyFail()
+			faultStore.Record("socks-udp", remoteAddr.String(), "direct", werr.Error())
+		}
 	}
 }
 
@@ -977,11 +983,20 @@ func (s *socksUDPSession) pumpUpstreamReplies(pc net.PacketConn, expectedRelay n
 		if cliAddr == nil {
 			continue
 		}
-		if _, _, _, err := parseSocksUDPPacket(buf[:n]); err != nil {
+		_, _, replyPayload, err := parseSocksUDPPacket(buf[:n])
+		if err != nil {
 			continue
 		}
+		upstream := ""
+		if assoc != nil && assoc.parent != nil {
+			upstream = socksParentLabel(assoc.parent)
+		}
+		trafficStats.Add(upstream, false, 0, int64(len(replyPayload)))
 		s.touch()
-		_, _ = s.clientUDP.WriteTo(buf[:n], cliAddr)
+		if _, werr := s.clientUDP.WriteTo(buf[:n], cliAddr); werr != nil {
+			runtimeHealth.IncUDPReplyFail()
+			faultStore.Record("socks-udp", cliAddr.String(), upstream, werr.Error())
+		}
 	}
 }
 
@@ -1033,18 +1048,22 @@ func (s *socksUDPSession) run() {
 			break
 		}
 		if !s.isAllowedClientSource(srcAddr) {
+			runtimeHealth.IncUDPDrop()
 			continue
 		}
 
 		dstHost, dstPort, payload, err := parseSocksUDPPacket(buf[:n])
 		if err != nil {
+			runtimeHealth.IncUDPDrop()
 			continue
 		}
 		if !s.pinClientAddr(srcAddr) {
+			runtimeHealth.IncUDPDrop()
 			continue
 		}
 
 		if !isUDPPortAllowed(dstPort) {
+			runtimeHealth.IncUDPDrop()
 			s.recordRateLimitedEvent(dstHost, dstPort, "failed", "udp-port-denied", "port not allowed by udpAllowedPort")
 			continue
 		}
@@ -1058,14 +1077,19 @@ func (s *socksUDPSession) run() {
 		hasParent := !parentProxy.empty()
 		decision := decideInitialRouteForURL(&url, siteInfo, hasParent, "udp")
 		if decision.mode == routeBlock {
+			runtimeHealth.IncUDPDrop()
+			trafficStats.IncBlocked()
 			s.recordRateLimitedEvent(dstHost, dstPort, "blocked", decision.reason, "")
 			continue
 		}
 		fallbackFromProxy := false
 		if decision.mode == routeProxyOnly && decision.proxyName != "" {
 			if srvLabel, uerr := s.sendViaNamedUpstream(decision.proxyName, buf[:n]); uerr == nil {
+				trafficStats.Add(srvLabel, false, int64(len(payload)), 0)
 				s.recordEventOnce(&url, "proxy", decision.reason, srvLabel)
 			} else {
+				runtimeHealth.IncUDPDrop()
+				faultStore.Record("socks-udp", url.HostPort, decision.proxyName, uerr.Error())
 				s.recordRateLimitedEvent(dstHost, dstPort, "failed", decision.reason, uerr.Error())
 			}
 			continue
@@ -1073,14 +1097,18 @@ func (s *socksUDPSession) run() {
 		if decision.mode == routeProxyOnly || decision.mode == routeProxyWithDirectFallback {
 			if hasParent {
 				if srvLabel, uerr := s.sendViaUpstream(buf[:n]); uerr == nil {
+					trafficStats.Add(srvLabel, false, int64(len(payload)), 0)
 					s.recordEventOnce(&url, "proxy", decision.reason, srvLabel)
 					continue
 				} else if decision.mode == routeProxyOnly {
+					runtimeHealth.IncUDPDrop()
+					faultStore.Record("socks-udp", url.HostPort, "proxy", uerr.Error())
 					s.recordRateLimitedEvent(dstHost, dstPort, "failed", decision.reason, uerr.Error())
 					continue
 				}
 				fallbackFromProxy = true
 			} else if decision.mode == routeProxyOnly {
+				runtimeHealth.IncUDPDrop()
 				s.recordRateLimitedEvent(dstHost, dstPort, "failed", decision.reason, "no parent proxy")
 				continue
 			}
@@ -1088,13 +1116,18 @@ func (s *socksUDPSession) run() {
 
 		dstAddr, err := s.resolveUDP(dstHost, dstPort)
 		if err != nil {
+			runtimeHealth.IncUDPDrop()
+			faultStore.Record("socks-udp", url.HostPort, "direct", err.Error())
 			s.recordRateLimitedEvent(dstHost, dstPort, "failed", "direct-resolve-failed", err.Error())
 			continue
 		}
 		if err := s.sendViaDirect(payload, dstAddr); err != nil {
+			runtimeHealth.IncUDPDrop()
+			faultStore.Record("socks-udp", url.HostPort, "direct", err.Error())
 			s.recordRateLimitedEvent(dstHost, dstPort, "failed", "direct-write-failed", err.Error())
 			continue
 		}
+		trafficStats.Add("direct", true, int64(len(payload)), 0)
 		reason := decision.reason
 		if reason == "" {
 			reason = "direct"

@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,24 +21,27 @@ var webUIHTML []byte
 var processStartTime = time.Now()
 
 type webStatusResponse struct {
-	Version         string             `json:"version"`
-	UptimeSec       int64              `json:"uptimeSec"`
-	ListenAddrs     []string           `json:"listenAddrs"`
-	AlwaysProxy     bool               `json:"alwaysProxy"`
-	RaceDelay       string             `json:"raceDelay"`
-	DialTimeout     string             `json:"dialTimeout"`
-	ReadTimeout     string             `json:"readTimeout"`
-	NetworkBad      bool               `json:"networkBad"`
-	EstimateTarget  string             `json:"estimateTarget"`
-	EstimateFailCnt int32              `json:"estimateFailCnt"`
-	ActiveClients   int32              `json:"activeClients"`
-	Parents         []ParentStatus     `json:"parents"`
-	TempBlocked     []TempBlockedEntry `json:"tempBlocked"`
-	UserDirect      []string           `json:"userDirect"`
-	UserBlocked     []string           `json:"userBlocked"`
-	RuleSets        []RuleSetStatus    `json:"ruleSets"`
-	StatsSummary    StatsSummary       `json:"statsSummary"`
-	ConfigFiles     map[string]string  `json:"configFiles"`
+	Version         string                 `json:"version"`
+	UptimeSec       int64                  `json:"uptimeSec"`
+	ListenAddrs     []string               `json:"listenAddrs"`
+	AlwaysProxy     bool                   `json:"alwaysProxy"`
+	RaceDelay       string                 `json:"raceDelay"`
+	DialTimeout     string                 `json:"dialTimeout"`
+	ReadTimeout     string                 `json:"readTimeout"`
+	NetworkBad      bool                   `json:"networkBad"`
+	EstimateTarget  string                 `json:"estimateTarget"`
+	EstimateFailCnt int32                  `json:"estimateFailCnt"`
+	ActiveClients   int32                  `json:"activeClients"`
+	Parents         []ParentStatus         `json:"parents"`
+	TempBlocked     []TempBlockedEntry     `json:"tempBlocked"`
+	UserDirect      []string               `json:"userDirect"`
+	UserBlocked     []string               `json:"userBlocked"`
+	RuleSets        []RuleSetStatus        `json:"ruleSets"`
+	StatsSummary    StatsSummary           `json:"statsSummary"`
+	Traffic         TrafficSnapshot        `json:"traffic"`
+	Runtime         RuntimeMetricsSnapshot `json:"runtime"`
+	Faults          []FaultEntry           `json:"faults"`
+	ConfigFiles     map[string]string      `json:"configFiles"`
 }
 
 func isLoopbackListen(addr string) bool {
@@ -156,11 +160,15 @@ func buildWebStatus() webStatusResponse {
 		UserBlocked:     userBlocked,
 		RuleSets:        ruleManager.Statuses(),
 		StatsSummary:    siteStat.GetStatsSummary(),
+		Traffic:         trafficStats.Snapshot(),
+		Runtime:         runtimeHealth.Snapshot(),
+		Faults:          faultStore.List(""),
 		ConfigFiles: map[string]string{
 			"rcFile":      config.RcFile,
 			"directFile":  config.DirectFile,
 			"blockedFile": config.BlockedFile,
 			"statFile":    config.StatFile,
+			"faultFile":   config.FaultFile,
 		},
 	}
 }
@@ -308,7 +316,195 @@ func newWebHandler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
+	mux.HandleFunc("/api/reset-traffic", func(w http.ResponseWriter, r *http.Request) {
+		if !requirePOSTAndCSRF(w, r) {
+			return
+		}
+		trafficStats.Reset()
+		runtimeHealth.ResetCounters()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/faults", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		cat := r.URL.Query().Get("category")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"faults": faultStore.List(cat),
+		})
+	})
+
+	mux.HandleFunc("/api/clear-faults", func(w http.ResponseWriter, r *http.Request) {
+		if !requirePOSTAndCSRF(w, r) {
+			return
+		}
+		if err := faultStore.Clear(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/diagnose", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		diag, err := diagnoseRoute(
+			r.URL.Query().Get("target"),
+			r.URL.Query().Get("port"),
+			r.URL.Query().Get("network"),
+		)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, diag)
+	})
+
 	return webAuthMiddleware(mux)
+}
+
+type RouteDiagnosis struct {
+	Target      string               `json:"target"`
+	Host        string               `json:"host"`
+	Domain      string               `json:"domain,omitempty"`
+	Port        uint16               `json:"port"`
+	Network     string               `json:"network"`
+	Action      string               `json:"action"`
+	Reason      string               `json:"reason"`
+	ProxyName   string               `json:"proxyName,omitempty"`
+	Upstream    string               `json:"upstream"`
+	SiteState   string               `json:"siteState"`
+	PortAllowed bool                 `json:"portAllowed"`
+	WouldRace   bool                 `json:"wouldRace"`
+	MatchedSets []RuleSetMatchDetail `json:"matchedSets"`
+}
+
+func formatDiagnosisParentLabel(p ParentProxy) string {
+	switch v := p.(type) {
+	case *socksParent:
+		return "socks5://" + v.server
+	case *httpParent:
+		return "http://" + v.server
+	default:
+		if p != nil {
+			return p.getServer()
+		}
+		return ""
+	}
+}
+
+func resolveDiagnosisDefaultUpstream() string {
+	if bp, ok := parentProxy.(*backupParentPool); ok && len(bp.parent) > 0 {
+		idx := int(bp.preferred.Load())
+		if idx < 0 || idx >= len(bp.parent) {
+			idx = 0
+		}
+		return formatDiagnosisParentLabel(bp.parent[idx].ParentProxy)
+	}
+	if parentProxy != nil && !parentProxy.empty() {
+		return "parent-pool"
+	}
+	return "no parent proxy configured"
+}
+
+func diagnoseRoute(rawTarget, portStr, network string) (RouteDiagnosis, error) {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return RouteDiagnosis{}, errors.New("target is required")
+	}
+
+	netLower := strings.ToLower(strings.TrimSpace(network))
+	if netLower == "" {
+		netLower = "tcp"
+	}
+	if netLower != "tcp" && netLower != "udp" {
+		return RouteDiagnosis{}, fmt.Errorf("invalid network %q (expected tcp or udp)", network)
+	}
+
+	u, err := ParseRequestURI(target)
+	if err != nil || u.Host == "" {
+		return RouteDiagnosis{}, fmt.Errorf("invalid target %q", rawTarget)
+	}
+
+	if ps := strings.TrimSpace(portStr); ps != "" {
+		if _, perr := parsePortNumber(ps); perr != nil {
+			return RouteDiagnosis{}, perr
+		}
+		u.Port = ps
+		u.HostPort = net.JoinHostPort(u.Host, ps)
+	} else if u.Port == "" {
+		u.Port = "443"
+		u.HostPort = net.JoinHostPort(u.Host, "443")
+	}
+
+	portNum, err := parsePortNumber(u.Port)
+	if err != nil {
+		return RouteDiagnosis{}, err
+	}
+
+	vc := siteStat.PeekVisitCnt(u)
+	hasParent := !parentProxy.empty()
+	decision := decideInitialRouteWithMatcher(u, vc, hasParent, netLower, ruleManager.MatchReadOnly)
+	matchedSets := ruleManager.MatchAll(u.Host, portNum, netLower)
+	if matchedSets == nil {
+		matchedSets = []RuleSetMatchDetail{}
+	}
+
+	var actionStr, upstreamStr string
+	switch decision.mode {
+	case routeBlock:
+		actionStr = "block"
+		upstreamStr = "blocked"
+	case routeDirect:
+		actionStr = "direct"
+		upstreamStr = "direct"
+	case routeProxyOnly:
+		actionStr = "proxy"
+		if decision.proxyName != "" {
+			if pwf, rerr := resolveRuleProxy(decision.proxyName); rerr == nil {
+				upstreamStr = decision.proxyName + " -> " + formatDiagnosisParentLabel(pwf.ParentProxy)
+			} else {
+				upstreamStr = "unconfigured (" + rerr.Error() + ")"
+			}
+		} else {
+			upstreamStr = resolveDiagnosisDefaultUpstream()
+		}
+	case routeProxyWithDirectFallback:
+		actionStr = "proxy"
+		upstreamStr = resolveDiagnosisDefaultUpstream() + " (fallback: direct)"
+	}
+
+	portAllowed := isTunnelPortAllowed(u.Port)
+	if netLower == "udp" {
+		portAllowed = isUDPPortAllowed(portNum)
+	}
+	wouldRace := netLower == "tcp" &&
+		decision.mode == routeDirect &&
+		decision.reason != "always-direct" &&
+		decision.reason != "no-parent" &&
+		!strings.HasPrefix(decision.reason, "ruleset:") &&
+		config.RaceDelay > 0 &&
+		!vc.IsConfirmedDirect()
+
+	return RouteDiagnosis{
+		Target:      u.HostPort,
+		Host:        u.Host,
+		Domain:      u.Domain,
+		Port:        portNum,
+		Network:     netLower,
+		Action:      actionStr,
+		Reason:      decision.reason,
+		ProxyName:   decision.proxyName,
+		Upstream:    upstreamStr,
+		SiteState:   describeVisitCnt(vc, time.Now()),
+		PortAllowed: portAllowed,
+		WouldRace:   wouldRace,
+		MatchedSets: matchedSets,
+	}, nil
 }
 
 func startWebServer(wg *sync.WaitGroup, stop <-chan struct{}) {

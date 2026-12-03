@@ -173,8 +173,16 @@
     </div>
 
     <div class="card">
-      <h2>上游 SOCKS5 节点</h2>
-      <div id="parentsBox"><div class="empty">无上游代理</div></div>
+      <h2>上游代理节点</h2>
+      <div id="parentsBox"><div class="empty">未配置上游代理（仅直连）</div></div>
+    </div>
+
+    <div class="card">
+      <h2>实时流量统计 <button id="resetTrafficBtn" class="btn-sm">清零流量</button></h2>
+      <div class="kv"><span>总流量 (↑ / ↓)</span><span id="totTrafficVal" class="mono">0 B / 0 B</span></div>
+      <div class="kv"><span>实时速率 (↑ / ↓)</span><span id="rateTrafficVal" class="mono">0 B/s / 0 B/s</span></div>
+      <div class="kv"><span>直连 / 代理流量</span><span id="splitTrafficVal" class="mono">0 B / 0 B</span></div>
+      <div class="kv"><span>累计拦截 (block)</span><span id="blockedReqVal" class="mono">0</span></div>
     </div>
 
     <div class="card">
@@ -183,6 +191,15 @@
       <div class="kv"><span>自动学习直连 / 代理</span><span id="learnedStatsVal" class="mono">0 / 0</span></div>
       <div class="kv"><span>当前临时封锁 (2m冷却)</span><span id="tempStatVal" class="mono">0</span></div>
       <div class="kv"><span>统计域名总数</span><span id="totalStatVal" class="mono">0</span></div>
+    </div>
+
+    <div class="card">
+      <h2>运行健康与资源</h2>
+      <div class="kv"><span>TCP 连接 / UDP Flow</span><span id="rtConnsVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>UDP 细项 (SOCKS/TPROXY/共享)</span><span id="rtUdpDetailVal" class="mono">0 / 0 / 0</span></div>
+      <div class="kv"><span>协程数 / 内存 (Alloc / Sys)</span><span id="rtResVal" class="mono">0 · 0 B / 0 B</span></div>
+      <div class="kv"><span>UDP 丢包 / 回包失败</span><span id="rtUdpErrVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>Accept 异常 / 限流拒绝</span><span id="rtTcpErrVal" class="mono">0 / 0</span></div>
     </div>
   </div>
 
@@ -199,6 +216,8 @@
     <button class="tab-btn" data-tab="temp">临时封锁 <span id="tempCount">(0)</span></button>
     <button class="tab-btn" data-tab="rules">手动规则 <span id="rulesCount">(0)</span></button>
     <button class="tab-btn" data-tab="rulesets">规则集 <span id="ruleSetsCount">(0)</span></button>
+    <button class="tab-btn" data-tab="faults">故障摘要 <span id="faultsCount">(0)</span></button>
+    <button class="tab-btn" data-tab="diagnose">规则诊断</button>
   </div>
 
   <div class="panel" id="tab-events">
@@ -285,6 +304,7 @@
             <th>格式</th>
             <th>来源</th>
             <th>规则数</th>
+            <th>命中次数</th>
             <th>上次更新</th>
             <th>状态</th>
           </tr>
@@ -292,6 +312,56 @@
         <tbody id="ruleSetsBody"></tbody>
       </table>
     </div>
+  </div>
+
+  <div class="panel" id="tab-faults" style="display:none">
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <select id="faultCatFilter">
+          <option value="">全部分类</option>
+          <option value="upstream-socks">upstream-socks</option>
+          <option value="upstream-http">upstream-http</option>
+          <option value="tproxy-udp">tproxy-udp</option>
+          <option value="socks-udp">socks-udp</option>
+          <option value="accept">accept</option>
+          <option value="ruleset">ruleset</option>
+          <option value="panic">panic</option>
+        </select>
+        <span class="muted">持久化文件: <span id="faultFileVal" class="mono">-</span></span>
+      </div>
+      <button id="clearFaultsBtn" class="btn-sm">清空故障摘要</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>最近时间</th>
+            <th>分类</th>
+            <th>目标</th>
+            <th>上游</th>
+            <th>次数</th>
+            <th>摘要信息</th>
+          </tr>
+        </thead>
+        <tbody id="faultsBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" id="tab-diagnose" style="display:none">
+    <div class="toolbar">
+      <div class="toolbar-left" style="flex:1">
+        <input type="text" id="diagTarget" style="min-width:260px;flex:1" placeholder="输入域名 / IP / URL，例如 www.google.com 或 https://ads.example.com:8443">
+        <input type="text" id="diagPort" style="width:90px" placeholder="端口(443)">
+        <select id="diagNet">
+          <option value="tcp">TCP</option>
+          <option value="udp">UDP</option>
+        </select>
+        <button id="diagRunBtn" class="btn-primary">立即诊断</button>
+      </div>
+      <span class="muted">只读模拟分流引擎，不会修改学习统计与命中计数</span>
+    </div>
+    <div id="diagResultBox"><div class="empty">输入目标域名或 URL 后点击“立即诊断”</div></div>
   </div>
 </div>
 
@@ -329,6 +399,15 @@
     try { data = text ? JSON.parse(text) : {}; } catch (_) {}
     if (!res.ok) throw new Error(data.error || text || ('HTTP ' + res.status));
     return data;
+  }
+
+  function fmtBytes(n) {
+    n = Number(n || 0);
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+    return n.toFixed(n >= 100 ? 0 : 1) + ' ' + units[i];
   }
 
   function fmtUptime(sec) {
@@ -392,10 +471,65 @@
     $('timeoutVal').textContent = (st.dialTimeout || '-') + ' / ' + (st.readTimeout || '-');
     $('probeVal').textContent = st.estimateTarget || '-';
 
+    const tr = st.traffic || {};
+    $('totTrafficVal').textContent = fmtBytes(tr.totalTxBytes) + ' / ' + fmtBytes(tr.totalRxBytes);
+    $('rateTrafficVal').textContent = fmtBytes(Math.round(tr.txBytesPerSec || 0)) + '/s / ' + fmtBytes(Math.round(tr.rxBytesPerSec || 0)) + '/s';
+    $('splitTrafficVal').textContent = fmtBytes((tr.directTxBytes || 0) + (tr.directRxBytes || 0)) + ' / ' + fmtBytes((tr.proxyTxBytes || 0) + (tr.proxyRxBytes || 0));
+    $('blockedReqVal').textContent = String(tr.blockedRequests || 0);
+
+    const rt = st.runtime || {};
+    $('rtConnsVal').textContent = (rt.activeTcpConns || 0) + ' / ' + (rt.activeUdpFlows || 0);
+    $('rtUdpDetailVal').textContent = (rt.activeSocksUdpSessions || 0) + ' / ' + (rt.activeTproxyUdpFlows || 0) + ' / ' + (rt.activeTproxySharedUpstreams || 0);
+    $('rtResVal').textContent = (rt.goroutines || 0) + ' · ' + fmtBytes(rt.memAllocBytes) + ' / ' + fmtBytes(rt.memSysBytes) + ' (GC ' + (rt.memNumGC || 0) + ')';
+    const udpErrEl = $('rtUdpErrVal');
+    const udpDrop = rt.udpDroppedPackets || 0;
+    const udpFail = rt.udpReplyFailures || 0;
+    udpErrEl.textContent = udpDrop + ' / ' + udpFail;
+    udpErrEl.style.color = (udpDrop > 0 || udpFail > 0) ? 'var(--red)' : '';
+    const tcpErrEl = $('rtTcpErrVal');
+    const accErr = rt.tcpAcceptErrors || 0;
+    const rejErr = rt.tcpRejectedClients || 0;
+    tcpErrEl.textContent = accErr + ' / ' + rejErr;
+    tcpErrEl.style.color = (accErr > 0 || rejErr > 0) ? 'var(--amber)' : '';
+
+    $('faultFileVal').textContent = (st.configFiles && st.configFiles.faultFile) || '-';
+    const allFaults = st.faults || [];
+    $('faultsCount').textContent = '(' + allFaults.length + ')';
+    const catFilter = ($('faultCatFilter').value || '').toLowerCase();
+    const filteredFaults = catFilter ? allFaults.filter((f) => String(f.category || '').toLowerCase() === catFilter) : allFaults;
+    const fBody = $('faultsBody');
+    fBody.innerHTML = '';
+    if (filteredFaults.length === 0) {
+      fBody.innerHTML = '<tr><td colspan="6" class="empty">暂无故障摘要记录</td></tr>';
+    } else {
+      filteredFaults.forEach((f) => {
+        const tr = document.createElement('tr');
+        const tdTime = document.createElement('td'); tdTime.className = 'mono muted';
+        tdTime.textContent = (f.lastSeen || '-').replace('T', ' ').replace(/Z|[+-]\d{2}:\d{2}$/, '');
+        if (f.firstSeen && f.firstSeen !== f.lastSeen) {
+          tdTime.title = '首次: ' + f.firstSeen;
+        }
+        const tdCat = document.createElement('td');
+        const catSpan = document.createElement('span');
+        catSpan.className = 'pill ' + (f.category === 'panic' ? 'pill-bad' : 'act-retry-proxy');
+        catSpan.textContent = f.category || '-';
+        tdCat.appendChild(catSpan);
+        const tdTgt = document.createElement('td'); tdTgt.className = 'mono'; tdTgt.textContent = f.target || '-';
+        const tdUp = document.createElement('td'); tdUp.className = 'mono muted'; tdUp.textContent = f.upstream || '-';
+        const tdCnt = document.createElement('td'); tdCnt.className = 'mono'; tdCnt.textContent = 'x' + (f.count || 1);
+        const tdMsg = document.createElement('td'); tdMsg.className = 'mono'; tdMsg.textContent = f.message || '-';
+        tr.append(tdTime, tdCat, tdTgt, tdUp, tdCnt, tdMsg);
+        fBody.appendChild(tr);
+      });
+    }
+
+    const bucketByUp = {};
+    (tr.byUpstream || []).forEach((b) => { bucketByUp[b.upstream] = b; });
+
     const pbox = $('parentsBox');
     pbox.innerHTML = '';
     if (!st.parents || st.parents.length === 0) {
-      pbox.innerHTML = '<div class="empty">未配置上游 SOCKS5 代理（仅直连）</div>';
+      pbox.innerHTML = '<div class="empty">未配置上游代理（仅直连）</div>';
     } else {
       st.parents.forEach((p) => {
         const row = document.createElement('div');
@@ -404,19 +538,27 @@
         if (p.name) {
           const badge = document.createElement('span');
           badge.className = 'pill act-proxy';
-          badge.style.marginRight = '8px';
+          badge.style.marginRight = '6px';
           badge.textContent = p.name;
           left.appendChild(badge);
+        }
+        if (p.type) {
+          const tbadge = document.createElement('span');
+          tbadge.className = 'pill pill-info';
+          tbadge.style.marginRight = '8px';
+          tbadge.textContent = p.type.toUpperCase();
+          left.appendChild(tbadge);
         }
         const srv = document.createElement('span');
         srv.className = 'mono';
         srv.textContent = p.server;
         left.appendChild(srv);
 
+        const bucket = bucketByUp[p.name ? (p.name + ' (' + p.server + ')') : p.server] || bucketByUp[p.server];
         const meta = document.createElement('span');
         meta.className = 'muted';
         meta.style.marginLeft = '8px';
-        meta.textContent = '失败: ' + p.failCount;
+        meta.textContent = '失败: ' + p.failCount + (bucket ? (' · ↑' + fmtBytes(bucket.txBytes) + ' ↓' + fmtBytes(bucket.rxBytes)) : '');
         left.appendChild(meta);
 
         row.appendChild(left);
@@ -493,7 +635,7 @@
     const rsBody = $('ruleSetsBody');
     rsBody.innerHTML = '';
     if (rsets.length === 0) {
-      rsBody.innerHTML = '<tr><td colspan="7" class="empty">暂未在 rc 中配置 ruleSet</td></tr>';
+      rsBody.innerHTML = '<tr><td colspan="8" class="empty">暂未在 rc 中配置 ruleSet</td></tr>';
     } else {
       const actBadge = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-blocked' };
       const actText = { direct: '直连 (direct)', proxy: '代理 (proxy)', block: '拦截 (block)' };
@@ -509,6 +651,7 @@
         const tdFmt = document.createElement('td'); tdFmt.className = 'mono'; tdFmt.textContent = (rs.format || 'auto').toUpperCase() + (rs.remote ? ' · 在线' : ' · 本地');
         const tdSrc = document.createElement('td'); tdSrc.className = 'mono muted'; tdSrc.textContent = rs.source;
         const tdCnt = document.createElement('td'); tdCnt.className = 'mono'; tdCnt.textContent = Number(rs.ruleCount || 0).toLocaleString();
+        const tdHit = document.createElement('td'); tdHit.className = 'mono'; tdHit.textContent = Number(rs.hitCount || 0).toLocaleString();
         const tdTime = document.createElement('td'); tdTime.className = 'mono muted';
         tdTime.textContent = rs.lastUpdated ? rs.lastUpdated.replace('T', ' ').replace(/Z|[+-]\d{2}:\d{2}$/, '') : '-';
         const tdSt = document.createElement('td');
@@ -531,7 +674,7 @@
           errDiv.textContent = rs.lastError;
           tdSt.appendChild(errDiv);
         }
-        tr.append(tdName, tdAct, tdFmt, tdSrc, tdCnt, tdTime, tdSt);
+        tr.append(tdName, tdAct, tdFmt, tdSrc, tdCnt, tdHit, tdTime, tdSt);
         rsBody.appendChild(tr);
       });
     }
@@ -632,10 +775,112 @@
     btn.addEventListener('click', () => {
       activeTab = btn.dataset.tab;
       document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      ['events', 'temp', 'rules', 'rulesets'].forEach((name) => {
+      ['events', 'temp', 'rules', 'rulesets', 'faults', 'diagnose'].forEach((name) => {
         $('tab-' + name).style.display = (name === activeTab) ? '' : 'none';
       });
     });
+  });
+
+  $('faultCatFilter').addEventListener('change', refreshAll);
+  $('clearFaultsBtn').addEventListener('click', async () => {
+    try { await apiPost('/api/clear-faults'); showToast('已清空故障摘要'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
+  });
+
+  function renderDiagnosis(d) {
+    const box = $('diagResultBox');
+    box.innerHTML = '';
+
+    const wrap = document.createElement('div');
+    wrap.style.display = 'grid';
+    wrap.style.gap = '10px';
+
+    const addKV = (k, vNode) => {
+      const row = document.createElement('div');
+      row.className = 'kv';
+      const s1 = document.createElement('span'); s1.textContent = k;
+      row.append(s1, vNode);
+      wrap.appendChild(row);
+    };
+
+    const targetSpan = document.createElement('span');
+    targetSpan.className = 'mono';
+    targetSpan.textContent = d.target + ' (' + String(d.network || 'tcp').toUpperCase() + (d.domain ? (', 主域 ' + d.domain) : '') + ')';
+    addKV('目标解析', targetSpan);
+
+    const actSpan = document.createElement('span');
+    const actBadge = document.createElement('span');
+    const clsMap = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-blocked' };
+    actBadge.className = 'pill ' + (clsMap[d.action] || 'pill-info');
+    actBadge.textContent = actionLabel(d.action === 'block' ? 'blocked' : d.action);
+    const reasonText = document.createElement('span');
+    reasonText.className = 'mono muted';
+    reasonText.style.marginLeft = '8px';
+    reasonText.textContent = d.reason || '-';
+    actSpan.append(actBadge, reasonText);
+    addKV('最终决策', actSpan);
+
+    const upSpan = document.createElement('span');
+    upSpan.className = 'mono';
+    upSpan.textContent = d.upstream || '-';
+    addKV('出站路径', upSpan);
+
+    const stSpan = document.createElement('span');
+    stSpan.className = 'mono';
+    stSpan.textContent = d.siteState || '-';
+    addKV('站点学习状态', stSpan);
+
+    const flagsSpan = document.createElement('span');
+    flagsSpan.className = 'mono';
+    flagsSpan.textContent = '端口放行: ' + (d.portAllowed ? '是' : '否') + ' · 错峰竞速: ' + (d.wouldRace ? '是' : '否');
+    addKV('运行约束', flagsSpan);
+
+    const matchBox = document.createElement('div');
+    const mh = document.createElement('div');
+    mh.style.margin = '6px 0';
+    mh.style.fontWeight = '600';
+    mh.textContent = '命中的 ruleSet (' + (d.matchedSets ? d.matchedSets.length : 0) + ')：';
+    matchBox.appendChild(mh);
+    if (!d.matchedSets || d.matchedSets.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.textContent = '未命中任何自定义 ruleSet';
+      matchBox.appendChild(empty);
+    } else {
+      d.matchedSets.forEach((m) => {
+        const row = document.createElement('div');
+        row.className = 'rule-row';
+        const left = document.createElement('span');
+        left.className = 'mono';
+        left.textContent = m.name + ' (' + m.action + ')';
+        const badge = document.createElement('span');
+        badge.className = 'pill ' + (m.winner ? 'pill-ok' : 'pill-info');
+        badge.textContent = m.winner ? '实际生效' : '被前序规则覆盖';
+        row.append(left, badge);
+        matchBox.appendChild(row);
+      });
+    }
+    wrap.appendChild(matchBox);
+    box.appendChild(wrap);
+  }
+
+  async function runDiagnosis() {
+    const target = $('diagTarget').value.trim();
+    if (!target) { showToast('请输入待诊断的目标域名或 URL', true); return; }
+    const port = $('diagPort').value.trim();
+    const net = $('diagNet').value;
+    try {
+      const data = await apiGet('/api/diagnose?target=' + encodeURIComponent(target) + '&port=' + encodeURIComponent(port) + '&network=' + encodeURIComponent(net));
+      renderDiagnosis(data);
+    } catch (e) {
+      showToast('诊断失败: ' + e.message, true);
+    }
+  }
+  $('diagRunBtn').addEventListener('click', runDiagnosis);
+  $('diagTarget').addEventListener('keydown', (e) => { if (e.key === 'Enter') runDiagnosis(); });
+  $('resetTrafficBtn').addEventListener('click', async () => {
+    try { await apiPost('/api/reset-traffic'); showToast('已清零流量统计'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
   });
 
   $('refreshBtn').addEventListener('click', refreshAll);

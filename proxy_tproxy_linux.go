@@ -346,6 +346,10 @@ func (tp *tproxyProxy) servePlatform(wg *sync.WaitGroup, quit <-chan struct{}) {
 			udpBackoff.reset()
 			origDst, oerr := parseOrigDstFromOOB(oob[:oobn])
 			if oerr != nil || n == 0 {
+				if oerr != nil {
+					runtimeHealth.IncUDPDrop()
+					faultStore.Record("tproxy-udp", tp.addr, "", oerr.Error())
+				}
 				continue
 			}
 			pkt := make([]byte, n)

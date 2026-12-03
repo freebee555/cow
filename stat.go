@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,8 @@ func (b *acceptErrorBackoff) onError(listener, addr string, err error) {
 		maxAcceptBackoff  = time.Second
 		acceptLogInterval = 5 * time.Second
 	)
+	runtimeHealth.IncTCPAcceptErr()
+	faultStore.Record("accept", addr, listener, err.Error())
 	if isErrTooManyOpenFd(err) {
 		connPool.CloseAll()
 	}
@@ -61,6 +64,8 @@ func canAcceptTCPClient() bool {
 
 func prepareAcceptedClientConn(conn net.Conn, listener string) bool {
 	if !canAcceptTCPClient() {
+		runtimeHealth.IncTCPReject()
+		faultStore.Record("accept", listener, "", fmt.Sprintf("active clients reached limit (%d)", atomic.LoadInt32(&maxActiveTCPClients)))
 		errl.Printf("%s proxy rejected connection from %s: active clients reached limit (%d)\n",
 			listener, conn.RemoteAddr(), atomic.LoadInt32(&maxActiveTCPClients))
 		conn.Close()

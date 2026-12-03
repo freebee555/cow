@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	version                   = "1.1.3"
+	version                   = "1.1.5"
 	defaultListenAddr         = "127.0.0.1:7777"
 	defaultEstimateTarget     = "connect.rom.miui.com/generate_204"
 	defaultRaceDelay          = 500 * time.Millisecond
@@ -156,6 +156,7 @@ type Config struct {
 	StatFile    string // Path for stat file
 	BlockedFile string // blocked sites specified by user
 	DirectFile  string // direct sites specified by user
+	FaultFile   string // recent fault summary JSON file
 
 	// not configurable in config file
 	PrintVer        bool
@@ -184,6 +185,7 @@ func initConfig(rcFile string) {
 	config.BlockedFile = filepath.Join(config.dir, blockedFname)
 	config.DirectFile = filepath.Join(config.dir, directFname)
 	config.StatFile = filepath.Join(config.dir, statFname)
+	config.FaultFile = filepath.Join(config.dir, "faults.json")
 
 	config.DetectSSLErr = true
 	config.AlwaysProxy = false
@@ -327,15 +329,42 @@ func redactProxyURL(raw string) string {
 	return "***@" + raw[at+1:]
 }
 
-func parseSocks5ProxyURL(val string) *socksParent {
-	arr := strings.Split(val, "://")
+func parseHttpParent(val string) *httpParent {
+	var user, passwd, addr string
+	if idx := strings.LastIndex(val, "@"); idx != -1 {
+		creds := val[:idx]
+		addr = val[idx+1:]
+		parts := strings.SplitN(creds, ":", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			Fatal("parent http credentials must be user:password")
+		}
+		user, passwd = parts[0], parts[1]
+	} else {
+		addr = val
+	}
+	if err := checkServerAddr(addr); err != nil {
+		Fatal("parent http server", err)
+	}
+	if user != "" {
+		return newHttpParentWithAuth(addr, user, passwd)
+	}
+	return newHttpParent(addr)
+}
+
+func parseParentProxyURL(val string) ParentProxy {
+	arr := strings.SplitN(val, "://", 2)
 	if len(arr) != 2 || arr[0] == "" {
 		Fatal("proxy has no protocol specified:", redactProxyURL(val))
 	}
-	if strings.ToLower(arr[0]) != "socks5" {
+	switch strings.ToLower(arr[0]) {
+	case "socks5":
+		return parseSocks5Parent(arr[1])
+	case "http":
+		return parseHttpParent(arr[1])
+	default:
 		Fatalf("no such protocol %q\n", arr[0])
+		return nil
 	}
-	return parseSocks5Parent(arr[1])
 }
 
 // proxyParser provides functions to parse different types of parent proxy
@@ -345,14 +374,23 @@ func (p proxyParser) ProxySocks5(val string) {
 	parentProxy.add(parseSocks5Parent(val))
 }
 
+func (p proxyParser) ProxyHttp(val string) {
+	parentProxy.add(parseHttpParent(val))
+}
+
 func (p configParser) ParseNamedProxy(name, val string) {
 	normName, idx, ok := parseProxyName(name)
 	if !ok || idx < 1 {
 		Fatalf("invalid named proxy option %q\n", name)
 	}
-	sp := parseSocks5ProxyURL(val)
-	sp.name = normName
-	if err := namedParentProxies.add(normName, idx, sp); err != nil {
+	pp := parseParentProxyURL(val)
+	switch p := pp.(type) {
+	case *socksParent:
+		p.name = normName
+	case *httpParent:
+		p.name = normName
+	}
+	if err := namedParentProxies.add(normName, idx, pp); err != nil {
 		Fatal(err)
 	}
 }
@@ -457,7 +495,7 @@ func (p configParser) ParseProxy(val string) {
 	if len(arr) != 2 || arr[0] == "" {
 		Fatal("proxy has no protocol specified:", redactProxyURL(val))
 	}
-	protocol := arr[0]
+	protocol := strings.ToLower(arr[0])
 
 	methodName := "Proxy" + strings.ToUpper(protocol[0:1]) + protocol[1:]
 	method := parser.MethodByName(methodName)
@@ -846,6 +884,10 @@ func (p configParser) ParseTproxySniffTimeout(val string) {
 // overrideConfig should contain options from command line to override options
 // in config file.
 func parseConfig(rc string, override *Config) {
+	parseConfigWithOptions(rc, override, true)
+}
+
+func parseConfigWithOptions(rc string, override *Config, allowUpgrade bool) {
 	// fmt.Println("rcFile:", path)
 	f, err := os.Open(expandTilde(rc))
 	if err != nil {
@@ -906,7 +948,7 @@ func parseConfig(rc string, override *Config) {
 	overrideConfig(&config, override)
 	checkConfig()
 
-	if configNeedUpgrade {
+	if allowUpgrade && configNeedUpgrade {
 		upgradeConfig(rc, lines)
 	}
 }

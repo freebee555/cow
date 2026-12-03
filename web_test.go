@@ -311,3 +311,161 @@ func TestWebAPIOverridesAndParentSelection(t *testing.T) {
 		t.Fatalf("unexpected named parent status: %+v", lastP)
 	}
 }
+
+func TestWebRuleDiagnoseAndTrafficStats(t *testing.T) {
+	origConfig := config
+	origAuth := auth
+	origSS := siteStat
+	origParent := parentProxy
+	origNamed := namedParentProxies
+	origRM := ruleManager
+	defer func() {
+		config = origConfig
+		auth = origAuth
+		siteStat = origSS
+		parentProxy = origParent
+		namedParentProxies = origNamed
+		ruleManager = origRM
+		trafficStats.Reset()
+	}()
+
+	tmpDir := t.TempDir()
+	initConfig(filepath.Join(tmpDir, "rc"))
+	config.WebAuth = "admin:pw"
+	auth.required = false
+
+	trafficStats.Reset()
+	parentProxy = &backupParentPool{}
+	parentProxy.add(newSocksParent("127.0.0.1:1080"))
+	namedParentProxies = newNamedParentStore()
+	_ = namedParentProxies.add("proxy1", 1, newHttpParentWithAuth("10.0.0.5:3128", "u", "p"))
+
+	siteStat = newSiteStat()
+	siteStat.load("")
+
+	rm := newRuleManager()
+	rules1, _, _ := parseRuleSetBytes([]byte(`{"version":2,"rules":[{"domain":"ads-and-proxy.example.com"}]}`), "json")
+	rules2, _, _ := parseRuleSetBytes([]byte(`{"version":2,"rules":[{"domain_suffix":"example.com"}]}`), "json")
+	rm.snapshot.Store(&ruleSnapshot{
+		sets: []*compiledRuleSet{
+			{cfg: RuleSetConfig{Name: "block-ads", Action: RuleActionBlock}, rules: rules1, loaded: true},
+			{cfg: RuleSetConfig{Name: "proxy-p1", Action: RuleAction("proxy1")}, rules: rules2, loaded: true},
+		},
+	})
+	ruleManager = rm
+
+	// Record real Match hit + traffic stats
+	if act, name, ok := ruleManager.Match("ads-and-proxy.example.com", 443, "tcp"); !ok || act != RuleActionBlock || name != "block-ads" {
+		t.Fatalf("unexpected Match result: act=%q name=%q ok=%v", act, name, ok)
+	}
+	trafficStats.IncConn("direct", true)
+	trafficStats.Add("direct", true, 120, 480)
+	trafficStats.IncConn("proxy1 (10.0.0.5:3128)", false)
+	trafficStats.Add("proxy1 (10.0.0.5:3128)", false, 200, 800)
+	trafficStats.IncBlocked()
+
+	h := newWebHandler()
+	doReq := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.SetBasicAuth("admin", "pw")
+		if method == http.MethodPost {
+			req.Header.Set("X-COW-CSRF", "1")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Diagnose shadowed match (block-ads wins, proxy-p1 shadowed) and verify read-only (no siteStat/hitCount mutation)
+	unseenCountBefore := len(siteStat.Vcnt)
+	rec := doReq(http.MethodGet, "/api/diagnose?target=https://ads-and-proxy.example.com:8443/path&network=tcp")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/diagnose = %d: %s", rec.Code, rec.Body.String())
+	}
+	var d1 RouteDiagnosis
+	if err := json.Unmarshal(rec.Body.Bytes(), &d1); err != nil {
+		t.Fatalf("unmarshal diag 1: %v", err)
+	}
+	if d1.Action != "block" || d1.Reason != "ruleset:block-ads" || len(d1.MatchedSets) != 2 ||
+		!d1.MatchedSets[0].Winner || d1.MatchedSets[1].Winner || d1.PortAllowed {
+		t.Fatalf("unexpected diag 1: %+v", d1)
+	}
+	if len(siteStat.Vcnt) != unseenCountBefore {
+		t.Fatalf("diagnose must not mutate siteStat.Vcnt: before=%d after=%d", unseenCountBefore, len(siteStat.Vcnt))
+	}
+
+	// 2. Diagnose named HTTP proxy match
+	rec = doReq(http.MethodGet, "/api/diagnose?target=sub.example.com&port=443&network=udp")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/diagnose udp = %d: %s", rec.Code, rec.Body.String())
+	}
+	var d2 RouteDiagnosis
+	_ = json.Unmarshal(rec.Body.Bytes(), &d2)
+	if d2.Action != "proxy" || d2.ProxyName != "proxy1" || !strings.Contains(d2.Upstream, "http://10.0.0.5:3128") || !d2.PortAllowed {
+		t.Fatalf("unexpected diag 2: %+v", d2)
+	}
+
+	// 3. Verify ruleSet HitCount was NOT incremented by diagnostics (still 1 / 0) and /api/status returns TrafficSnapshot
+	rec = doReq(http.MethodGet, "/api/status")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status = %d", rec.Code)
+	}
+	var st webStatusResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &st)
+	if st.RuleSets[0].HitCount != 1 || st.RuleSets[1].HitCount != 0 {
+		t.Fatalf("unexpected ruleSet hitCounts: %+v", st.RuleSets)
+	}
+	if st.Traffic.TotalTxBytes != 320 || st.Traffic.TotalRxBytes != 1280 || st.Traffic.BlockedRequests != 1 || len(st.Traffic.ByUpstream) != 2 {
+		t.Fatalf("unexpected traffic snapshot: %+v", st.Traffic)
+	}
+
+	// 4. POST /api/reset-traffic requires CSRF and resets counters
+	noCSRF := httptest.NewRequest(http.MethodPost, "/api/reset-traffic", nil)
+	noCSRF.SetBasicAuth("admin", "pw")
+	noCSRFRec := httptest.NewRecorder()
+	h.ServeHTTP(noCSRFRec, noCSRF)
+	if noCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("reset-traffic without CSRF = %d, want 403", noCSRFRec.Code)
+	}
+
+	rec = doReq(http.MethodPost, "/api/reset-traffic")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/reset-traffic = %d", rec.Code)
+	}
+	if snap := trafficStats.Snapshot(); snap.TotalTxBytes != 0 || snap.TotalRxBytes != 0 || snap.BlockedRequests != 0 {
+		t.Fatalf("expected zeroed traffic stats after reset, got %+v", snap)
+	}
+
+	// 5. Runtime health metrics & fault summary API (/api/status, /api/faults, /api/clear-faults)
+	_ = faultStore.Clear()
+	faultStore.Record("upstream-socks", "example.com:443", "127.0.0.1:1080", "error 1 (General SOCKS server failure)")
+	faultStore.Record("tproxy-udp", "8.8.8.8:53", "direct", "operation not permitted")
+
+	rec = doReq(http.MethodGet, "/api/status")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status = %d", rec.Code)
+	}
+	var stHealth webStatusResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &stHealth)
+	if stHealth.Runtime.Goroutines <= 0 || stHealth.Runtime.FaultCount < 2 || len(stHealth.Faults) < 2 {
+		t.Fatalf("expected runtime metrics and faults in /api/status, got runtime=%+v faults=%+v", stHealth.Runtime, stHealth.Faults)
+	}
+
+	rec = doReq(http.MethodGet, "/api/faults?category=upstream-socks")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "General SOCKS server failure") {
+		t.Fatalf("GET /api/faults filter failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	noCSRFClear := httptest.NewRequest(http.MethodPost, "/api/clear-faults", nil)
+	noCSRFClear.SetBasicAuth("admin", "pw")
+	noCSRFClearRec := httptest.NewRecorder()
+	h.ServeHTTP(noCSRFClearRec, noCSRFClear)
+	if noCSRFClearRec.Code != http.StatusForbidden {
+		t.Fatalf("clear-faults without CSRF = %d, want 403", noCSRFClearRec.Code)
+	}
+
+	rec = doReq(http.MethodPost, "/api/clear-faults")
+	if rec.Code != http.StatusOK || faultStore.Count() != 0 {
+		t.Fatalf("POST /api/clear-faults failed: code=%d count=%d", rec.Code, faultStore.Count())
+	}
+}

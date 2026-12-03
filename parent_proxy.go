@@ -58,6 +58,8 @@ func printParentProxy(parent []ParentWithFail) {
 		switch pc := parent[i].ParentProxy.(type) {
 		case *socksParent:
 			debug.Println("\tsocks parent: ", pc.server)
+		case *httpParent:
+			debug.Println("\thttp parent: ", pc.server)
 		}
 	}
 	for _, st := range namedParentProxies.statuses() {
@@ -93,10 +95,22 @@ type backupParentPool struct {
 type ParentStatus struct {
 	Index     int    `json:"index"`
 	Name      string `json:"name,omitempty"`
+	Type      string `json:"type,omitempty"`
 	Server    string `json:"server"`
 	FailCount int32  `json:"failCount"`
 	Preferred bool   `json:"preferred"`
 	Named     bool   `json:"named,omitempty"`
+}
+
+func parentProxyType(p ParentProxy) string {
+	switch p.(type) {
+	case *socksParent:
+		return "socks5"
+	case *httpParent:
+		return "http"
+	default:
+		return ""
+	}
 }
 
 func (pp *backupParentPool) empty() bool {
@@ -126,6 +140,7 @@ func (pp *backupParentPool) statuses() []ParentStatus {
 		res[i] = ParentStatus{
 			Index:     i,
 			Name:      name,
+			Type:      parentProxyType(pp.parent[i].ParentProxy),
 			Server:    pp.parent[i].getServer(),
 			FailCount: pp.parent[i].fail.Load(),
 			Preferred: i == pref,
@@ -222,6 +237,7 @@ func (s *namedParentStore) statuses() []ParentStatus {
 		res[i] = ParentStatus{
 			Index:     -1,
 			Name:      entry.name,
+			Type:      parentProxyType(entry.parent.ParentProxy),
 			Server:    entry.parent.getServer(),
 			FailCount: entry.parent.fail.Load(),
 			Named:     true,
@@ -527,6 +543,7 @@ func (sp *socksParent) dialAndHandshakeContext(ctx context.Context, targetLabel 
 		}
 		if err != nil {
 			if ctx.Err() == nil {
+				faultStore.Record("upstream-socks", targetLabel, socksParentLabel(sp), err.Error())
 				errl.Printf("can't connect to socks parent %s for %s: %v\n",
 					socksParentLabel(sp), targetLabel, err)
 			}
@@ -625,6 +642,8 @@ func connectParentWithContext(ctx context.Context, url *URL) (net.Conn, error) {
 		var err error
 		if sp, ok := p.ParentProxy.(*socksParent); ok {
 			conn, err = sp.connectContext(ctx, url)
+		} else if hp, ok := p.ParentProxy.(*httpParent); ok {
+			conn, err = hp.connectContext(ctx, url)
 		} else {
 			conn, err = p.ParentProxy.connect(url)
 		}
@@ -675,6 +694,7 @@ func socksParentNegotiate(c net.Conn, sp *socksParent, targetLabel string, logEr
 		methodMsg = socksMsgVerMethodUserPass
 	}
 	if _, err := c.Write(methodMsg); err != nil {
+		faultStore.Record("upstream-socks", targetLabel, label, err.Error())
 		errl.Printf("socks parent %s (%s) sending ver/method selection msg %v\n", label, targetLabel, err)
 		return fmt.Errorf("socks parent %s (%s) send ver/method selection: %w", label, targetLabel, err)
 	}
@@ -682,6 +702,7 @@ func socksParentNegotiate(c net.Conn, sp *socksParent, targetLabel string, logEr
 	var repBuf [2]byte
 	if _, err := io.ReadFull(c, repBuf[:]); err != nil {
 		if logErr || !isTransientHandshakeEOF(err) {
+			faultStore.Record("upstream-socks", targetLabel, label, "read ver/method selection: "+err.Error())
 			errl.Printf("socks parent %s (%s) read ver/method selection error %v\n", label, targetLabel, err)
 		} else {
 			debug.Printf("socks parent %s (%s) transient read ver/method selection error %v (retrying)\n", label, targetLabel, err)
@@ -689,6 +710,7 @@ func socksParentNegotiate(c net.Conn, sp *socksParent, targetLabel string, logEr
 		return fmt.Errorf("socks parent %s (%s) read ver/method selection: %w", label, targetLabel, err)
 	}
 	if repBuf[0] != 5 {
+		faultStore.Record("upstream-socks", targetLabel, label, fmt.Sprintf("ver/method selection reply error ver %d method %d", repBuf[0], repBuf[1]))
 		errl.Printf("socks parent %s (%s) ver/method selection reply error ver %d method %d\n",
 			label, targetLabel, repBuf[0], repBuf[1])
 		return socksProtocolErr
@@ -703,23 +725,30 @@ func socksParentNegotiate(c net.Conn, sp *socksParent, targetLabel string, logEr
 		}
 		return socksParentAuth(c, sp.user, sp.passwd)
 	default:
+		faultStore.Record("upstream-socks", targetLabel, label, fmt.Sprintf("ver/method selection reply error ver %d method %d", repBuf[0], repBuf[1]))
 		errl.Printf("socks parent %s (%s) ver/method selection reply error ver %d method %d\n",
 			label, targetLabel, repBuf[0], repBuf[1])
 		return socksProtocolErr
 	}
 }
 
-func readSocksReplyAddr(c net.Conn, targetLabel string) (string, uint16, error) {
+func readSocksReplyAddr(c net.Conn, parentLabel, targetLabel string) (string, uint16, error) {
+	label := targetLabel
+	if parentLabel != "" {
+		label = parentLabel + " -> " + targetLabel
+	}
 	// Read RFC 1928 variable-length reply: VER(1) + REP(1) + RSV(1) + ATYP(1) + BND.ADDR + BND.PORT(2)
 	var hdr [4]byte
 	if _, err := io.ReadFull(c, hdr[:]); err != nil {
 		if err != io.EOF {
-			errl.Printf("read socks reply err %v\n", err)
+			errl.Printf("read socks reply err (%s): %v\n", label, err)
 		}
+		faultStore.Record("upstream-socks", targetLabel, parentLabel, "read socks reply failed: "+err.Error())
 		return "", 0, fmt.Errorf("read socks reply failed: %w", err)
 	}
 	if hdr[0] != 5 {
-		errl.Printf("socks reply %s VER %d not supported\n", targetLabel, hdr[0])
+		errl.Printf("socks reply %s VER %d not supported\n", label, hdr[0])
+		faultStore.Record("upstream-socks", targetLabel, parentLabel, fmt.Sprintf("VER %d not supported", hdr[0]))
 		return "", 0, socksProtocolErr
 	}
 	if hdr[1] != 0 {
@@ -727,7 +756,8 @@ func readSocksReplyAddr(c net.Conn, targetLabel string) (string, uint16, error) 
 		if int(hdr[1]) < len(socksError) && socksError[hdr[1]] != "" {
 			msg = socksError[hdr[1]]
 		}
-		errl.Printf("socks reply %s error %d (%s)\n", targetLabel, hdr[1], msg)
+		errl.Printf("socks reply %s error %d (%s)\n", label, hdr[1], msg)
+		faultStore.Record("upstream-socks", targetLabel, parentLabel, fmt.Sprintf("error %d (%s)", hdr[1], msg))
 		return "", 0, fmt.Errorf("socks command failed: %s (code %d)", msg, hdr[1])
 	}
 
@@ -791,7 +821,7 @@ func socksParentHandshakeWithLog(c net.Conn, sp *socksParent, url *URL, logErr b
 		return err
 	}
 
-	_, _, err = readSocksReplyAddr(c, url.HostPort)
+	_, _, err = readSocksReplyAddr(c, socksParentLabel(sp), url.HostPort)
 	return err
 }
 
@@ -820,7 +850,7 @@ func socksParentUDPAssociateHandshakeWithLog(c net.Conn, sp *socksParent, logErr
 	if _, err := c.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return "", 0, err
 	}
-	host, port, err := readSocksReplyAddr(c, "udp-associate")
+	host, port, err := readSocksReplyAddr(c, socksParentLabel(sp), "udp-associate")
 	if err != nil {
 		return "", 0, err
 	}

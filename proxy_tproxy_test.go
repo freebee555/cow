@@ -464,3 +464,182 @@ func TestTProxyUDPManagerQUICRoutingAndReplies(t *testing.T) {
 		t.Fatalf("expected clean manager Close(), closed=%v flows=%d", replyWriter.closed.Load(), mgr.flowCount())
 	}
 }
+
+func TestTProxyUDPManagerSharedUpstreamAndCollisionFallback(t *testing.T) {
+	origParent := parentProxy
+	origSS := siteStat
+	origConfig := config
+	origRM := ruleManager
+	defer func() {
+		parentProxy = origParent
+		siteStat = origSS
+		config = origConfig
+		ruleManager = origRM
+	}()
+
+	initConfig("")
+	config.AlwaysProxy = true
+	config.TProxySniff = false
+	siteStat = newSiteStat()
+	siteStat.load("")
+	parentProxy = &mockParentPoolForRetry{
+		dial: func(u *URL) (net.Conn, error) {
+			return nil, errors.New("unused")
+		},
+	}
+	ruleManager = newRuleManager()
+
+	replyWriter := &mockTProxyReplyWriter{ch: make(chan recordedTProxyReply, 16)}
+	mgr := newTProxyUDPManager("0.0.0.0:7893", replyWriter)
+	defer mgr.Close()
+	mgr.idleTimeout = time.Hour
+	mgr.dnsTimeout = time.Hour
+
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1080}
+	sharedPC := newMockTProxyPacketConn()
+	dedicatedPC := newMockTProxyPacketConn()
+	c1, c2 := net.Pipe()
+	c3, c4 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	defer c3.Close()
+	defer c4.Close()
+
+	var assocCalls atomic.Int32
+	mgr.associateParent = func() (*socksUDPAssoc, error) {
+		n := assocCalls.Add(1)
+		if n == 1 {
+			return &socksUDPAssoc{ctrlConn: c2, relayAddr: relayAddr, parent: newSocksParent("127.0.0.1:1080")}, nil
+		}
+		return &socksUDPAssoc{ctrlConn: c4, relayAddr: relayAddr, parent: newSocksParent("127.0.0.1:1080")}, nil
+	}
+	var sockCalls atomic.Int32
+	mgr.listenPacket = func(network, address string) (net.PacketConn, error) {
+		if sockCalls.Add(1) == 1 {
+			return sharedPC, nil
+		}
+		return dedicatedPC, nil
+	}
+
+	client1 := netip.MustParseAddrPort("192.168.1.10:11111")
+	client2 := netip.MustParseAddrPort("192.168.1.20:22222")
+	dstA := netip.MustParseAddrPort("1.1.1.1:53")
+	dstB := netip.MustParseAddrPort("8.8.8.8:53")
+
+	// Flow 1 (client1 -> 1.1.1.1:53) initializes shared upstream #1
+	mgr.handlePacket(client1, dstA, []byte("qA"))
+	sentA := <-sharedPC.writeCh
+	hA, pA, dA, err := parseSocksUDPPacket(sentA.data)
+	if err != nil || hA != "1.1.1.1" || pA != 53 || string(dA) != "qA" {
+		t.Fatalf("unexpected shared pkt A: host=%q port=%d err=%v", hA, pA, err)
+	}
+
+	// Flow 2 (client1 -> 8.8.8.8:53) reuses the SAME shared upstream (assocCalls still 1!)
+	mgr.handlePacket(client1, dstB, []byte("qB"))
+	sentB := <-sharedPC.writeCh
+	hB, pB, dB, err := parseSocksUDPPacket(sentB.data)
+	if err != nil || hB != "8.8.8.8" || pB != 53 || string(dB) != "qB" {
+		t.Fatalf("unexpected shared pkt B: host=%q port=%d err=%v", hB, pB, err)
+	}
+	if assocCalls.Load() != 1 || mgr.sharedUpstreamCount() != 1 {
+		t.Fatalf("expected 1 shared UDP associate session, got assocCalls=%d sharedCount=%d",
+			assocCalls.Load(), mgr.sharedUpstreamCount())
+	}
+
+	// Replies from shared upstream demux back to the exact matching origDst
+	repB, _ := encodeSocksUDPPacket("8.8.8.8", 53, []byte("rB"))
+	repA, _ := encodeSocksUDPPacket("1.1.1.1", 53, []byte("rA"))
+	sharedPC.readCh <- mockTProxyUDPPacket{data: repB, addr: relayAddr}
+	sharedPC.readCh <- mockTProxyUDPPacket{data: repA, addr: relayAddr}
+
+	got1 := <-replyWriter.ch
+	got2 := <-replyWriter.ch
+	if got1.origDst != dstB || string(got1.payload) != "rB" || got2.origDst != dstA || string(got2.payload) != "rA" {
+		t.Fatalf("demuxed replies mismatch: got1=%+v got2=%+v", got1, got2)
+	}
+
+	// Flow 3 (client2 -> 1.1.1.1:53) collides on origDst, so falls back seamlessly to dedicated assocCalls == 2
+	mgr.handlePacket(client2, dstA, []byte("qA2"))
+	sentA2 := <-dedicatedPC.writeCh
+	hA2, pA2, dA2, err := parseSocksUDPPacket(sentA2.data)
+	if err != nil || hA2 != "1.1.1.1" || pA2 != 53 || string(dA2) != "qA2" {
+		t.Fatalf("unexpected fallback dedicated pkt: host=%q port=%d err=%v", hA2, pA2, err)
+	}
+	if assocCalls.Load() != 2 {
+		t.Fatalf("expected collision fallback to open 2nd associate session, got %d", assocCalls.Load())
+	}
+
+	repA2, _ := encodeSocksUDPPacket("1.1.1.1", 53, []byte("rA2"))
+	dedicatedPC.readCh <- mockTProxyUDPPacket{data: repA2, addr: relayAddr}
+	got3 := <-replyWriter.ch
+	if got3.origDst != dstA || got3.clientAddr != client2 || string(got3.payload) != "rA2" {
+		t.Fatalf("expected dedicated reply delivered strictly to client2, got %+v", got3)
+	}
+
+	mgr.Close()
+	if snap := runtimeHealth.Snapshot(); snap.ActiveTProxyUDPFlows != 0 || snap.ActiveTProxySharedUpstreams != 0 {
+		t.Fatalf("expected TPROXY active gauges at 0 after mgr.Close(), got flows=%d shared=%d",
+			snap.ActiveTProxyUDPFlows, snap.ActiveTProxySharedUpstreams)
+	}
+}
+
+type failingTProxyReplyWriter struct{}
+
+func (failingTProxyReplyWriter) SendReply(origDst, clientAddr netip.AddrPort, payload []byte) error {
+	return errors.New("simulated EPERM reply failure")
+}
+func (failingTProxyReplyWriter) Close() {}
+
+func TestTProxyUDPReplyFailureAndDropCounters(t *testing.T) {
+	origParent := parentProxy
+	origSS := siteStat
+	origConfig := config
+	origRM := ruleManager
+	defer func() {
+		parentProxy = origParent
+		siteStat = origSS
+		config = origConfig
+		ruleManager = origRM
+		runtimeHealth.ResetCounters()
+	}()
+
+	initConfig("")
+	config.TProxySniff = false
+	siteStat = newSiteStat()
+	siteStat.load("")
+	parentProxy = &mockParentPoolForRetry{}
+	ruleManager = newRuleManager()
+	runtimeHealth.ResetCounters()
+
+	directPC := newMockTProxyPacketConn()
+	mgr := newTProxyUDPManager("0.0.0.0:7893", failingTProxyReplyWriter{})
+	mgr.listenPacket = func(network, address string) (net.PacketConn, error) {
+		return directPC, nil
+	}
+	defer mgr.Close()
+
+	client := netip.MustParseAddrPort("192.168.1.33:33333")
+	dst := netip.MustParseAddrPort("8.8.8.8:53")
+
+	// Self-target triggers drop counter
+	mgr.handlePacket(client, netip.MustParseAddrPort("127.0.0.1:7893"), []byte("self"))
+	if snap := runtimeHealth.Snapshot(); snap.UDPDroppedPackets < 1 {
+		t.Fatalf("expected UDP drop counter >= 1, got %+v", snap)
+	}
+
+	// Reply writer error triggers reply failure counter + fault recording
+	mgr.handlePacket(client, dst, []byte("q"))
+	_ = <-directPC.writeCh
+	directPC.readCh <- mockTProxyUDPPacket{data: []byte("r"), addr: net.UDPAddrFromAddrPort(dst)}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if runtimeHealth.Snapshot().UDPReplyFailures >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if runtimeHealth.Snapshot().UDPReplyFailures < 1 {
+		t.Fatalf("expected UDPReplyFailures >= 1, got %+v", runtimeHealth.Snapshot())
+	}
+}

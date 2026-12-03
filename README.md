@@ -2,20 +2,20 @@
 
 COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网站，仅对需要翻墙的网站使用二级代理。
 
-当前版本：1.1.3  (modernized)
+当前版本：1.1.5  (modernized)
 
 ## 功能
 
 - **HTTP 监听模式** — 作为标准 HTTP 代理，浏览器设置代理即可使用，支持 PAC 自动配置
 - **SOCKS5 监听模式** — 原生 SOCKS5 服务器，支持 TCP `CONNECT` 与 UDP `UDP ASSOCIATE`（支持 QUIC/HTTP3 与 UDP 转发），支持认证、端口限制与连接后封锁重试
 - **Mixed 监听模式** — 单端口同时兼容 HTTP Proxy（含 `/pac`）与 SOCKS5
-- **Linux TPROXY 透明代理模式** — 原生支持 Linux `IP_TRANSPARENT` TCP + UDP 透明代理，内置零依赖 TLS SNI / HTTP Host / QUIC Initial SNI 首包嗅探与 `SO_MARK` 防环路，零改动接入 COW 智能分流与规则引擎
-- **SOCKS5 二级代理** — 仅支持 SOCKS5 作为上游代理（可选用户名密码认证），支持多个地址（故障自动切换）
+- **Linux TPROXY 透明代理模式** — 原生支持 Linux `IP_TRANSPARENT` TCP + UDP 透明代理（支持共享上游 `UDP ASSOCIATE` 会话池），内置零依赖 TLS SNI / HTTP Host / QUIC Initial SNI 首包嗅探与 `SO_MARK` 防环路
+- **SOCKS5 / HTTP CONNECT 二级代理** — 支持 SOCKS5 与轻量 HTTP CONNECT 上游（可选用户名密码认证），支持多地址故障转移与分流规则指定 `proxy` / `proxy1` / `proxy2`
 - **智能路由决策** — 自动学习哪些网站被墙，直连和代理动态切换，无需手动维护名单
 - **PAC 自动生成** — 直连成功的域名自动加入 PAC，浏览器可绕过 COW 直连加速
 - **内置域名列表** — 内置国内常见直连网站（社交、视频、银行、购物等）
 - **客户端认证** — 支持 IPv4/IPv6 CIDR 白名单与用户名/密码认证（HTTP 与 SOCKS5 均支持）
-- **内置 Web 状态/纠偏面板** — 单二进制内置网页面板（无需 Docker/前端依赖），可在远程主机/路由器部署，实时查看分流决策与耗时，1 秒强制直连/代理/解除误判并持久化热生效
+- **内置 Web 状态/诊断/纠偏面板** — 单二进制内置网页面板，支持实时上下行流量与 `ruleSet` 命中统计、运行健康指标（TCP 连接/UDP Flow/协程/内存/丢包与回包失败）、持久化故障摘要（`faults.json`）、只读分流命中诊断、实时请求查看与 1 秒强制直连/代理/解除误判并持久化热生效
 
 ## 与上游 COW 的区别
 
@@ -23,10 +23,10 @@ COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网�
 
 | 变更 | 说明 |
 |------|------|
-| **移除** Shadowsocks 父代理 | 仅保留 SOCKS5 |
+| **移除** Shadowsocks 父代理 | 仅保留 SOCKS5 与 HTTP CONNECT 上游 |
 | **移除** COW 加密协议 | 不再支持 cow:// 协议 |
 | **移除** SSH 隧道 | 不再支持 ssh:// 代理 |
-| **移除** HTTP 父代理 | 仅 SOCKS5 上游 |
+| **保留/重写** HTTP CONNECT 父代理 | 支持 `proxy = http://[user:pass@]host:port` 与分流节点 |
 | **移除** 负载均衡 | 简化为备份故障转移 |
 | **新增** SOCKS5 监听 | listen = socks5:// |
 | **升级** Go 1.23+ | 从 Go 1.4 升级 |
@@ -65,9 +65,10 @@ listen = http://127.0.0.1:7777
 # 本地 SOCKS5 代理（支持原生 SOCKS5 客户端）
 # listen = socks5://127.0.0.1:1080
 
-# SOCKS5 二级代理（支持可选 user:pass@ 前缀）
+# SOCKS5 / HTTP CONNECT 二级代理（支持可选 user:pass@ 前缀）
 proxy = socks5://127.0.0.1:1080
 # proxy = socks5://user:pass@127.0.0.1:1080
+# proxy1 = http://user:pass@192.168.1.100:8080
 
 # 可配置多个二级代理，按顺序使用，失败自动切换下一个
 # proxy = socks5://192.168.1.100:1080
@@ -81,12 +82,14 @@ proxy = socks5://127.0.0.1:1080
 
 PAC 地址为 `http://<监听地址>/pac`，可直接在浏览器 PAC 设置中填入。
 
-### 命令行选项
+### 命令行选项与诊断工具
 
 ```
-cow -h          查看所有选项
-cow -debug      开启调试日志
-cow -rc /path/to/rc  指定配置文件路径
+cow -h                         查看所有选项
+cow -debug                     开启调试日志
+cow -rc /path/to/rc            指定配置文件路径
+cow check [-rc ...] [-json]    离线校验 rc 配置、分流规则、本地 ruleSet 与命名代理完整性
+cow doctor [-rc ...] [-json]   检查权限/FD上限、监听与TPROXY能力、SO_MARK、策略路由、DNS与上游连通性
 ```
 
 ## 配置项说明
@@ -97,7 +100,7 @@ cow -rc /path/to/rc  指定配置文件路径
 | `tproxyMark` | Linux TPROXY 出站 socket 的 `SO_MARK` 标记（十进制或 `0xff`，用于绕过本机 `OUTPUT` 链防环路） | `tproxyMark = 255` |
 | `tproxySniff` | TPROXY 是否对 TCP（TLS SNI / HTTP Host）和 UDP（QUIC Initial SNI）执行首包域名嗅探（默认 `true`） | `tproxySniff = true` |
 | `tproxySniffTimeout` | TPROXY TCP 首包嗅探超时时间（默认 `150ms`） | `tproxySniffTimeout = 150ms` |
-| `proxy` | SOCKS5 二级代理 | `proxy = socks5://127.0.0.1:1080` 或 `proxy = socks5://user:pass@host:port` |
+| `proxy` | SOCKS5 / HTTP CONNECT 二级代理 | `proxy = socks5://127.0.0.1:1080` 或 `proxy = http://user:pass@host:port` |
 | `socksParent` | 同上，兼容旧配置 | `socksParent = 127.0.0.1:1080` |
 | `alwaysProxy` | 始终使用二级代理 | `alwaysProxy = true` |
 | `ruleSet` | 自定义分流规则集（`direct`/`proxy`/`block`，支持本地或在线 JSON / SRS） | `ruleSet = block https://example.com/ads.srs` |
@@ -129,7 +132,7 @@ Web 面板直接编译进单个 `cow` 可执行文件，无需任何额外前端
 
 2. **Linux systemd 一键安装部署**（使用仓库自带 [install-service.sh](script/install-service.sh) 与 [cow.service](doc/systemd/cow.service)）：
    ```bash
-   sudo ./script/install-service.sh --binary ./cow-1.1.3-linux-amd64 --proxy socks5://127.0.0.1:1080
+   sudo ./script/install-service.sh --binary ./cow-1.1.5-linux-amd64 --proxy socks5://127.0.0.1:1080
    ```
    脚本会自动安装到 `/usr/local/bin/cow`，初始化 `/etc/cow/rc`（随机生成 `webAuth` 密码）并注册开机自启 systemd 服务（已含 `CAP_NET_ADMIN` 权限以支持 TPROXY）；后续修改规则可执行 `sudo systemctl reload cow`（`SIGHUP` 不中断现有连接）。
 

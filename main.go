@@ -28,6 +28,15 @@ func lookPath() (argv0 string, err error) {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "check":
+			os.Exit(runCheckCLI(os.Args[2:]))
+		case "doctor":
+			os.Exit(runDoctorCLI(os.Args[2:]))
+		}
+	}
+
 	quit = make(chan struct{})
 	// Parse flags after load config to allow override options in config
 	cmdLineConfig := parseCmdLineConfig()
@@ -42,6 +51,7 @@ func main() {
 	initLog()
 	initAuth()
 	initSiteStat()
+	initFaultStore()
 	initPAC() // initPAC uses siteStat, so must init after site stat
 	go watchRuleFiles(quit)
 
@@ -81,6 +91,7 @@ func main() {
 
 	wg.Wait()
 	connPool.CloseAll()
+	_ = faultStore.Flush()
 
 	if relaunch {
 		info.Println("Relunching cow...")

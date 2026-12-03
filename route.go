@@ -160,6 +160,9 @@ func connUpstreamLabel(c net.Conn) string {
 	if sc, ok := c.(socksConn); ok && sc.parent != nil {
 		return socksParentLabel(sc.parent)
 	}
+	if hc, ok := c.(httpConn); ok && hc.parent != nil {
+		return httpParentLabel(hc.parent)
+	}
 	return fmt.Sprint(c)
 }
 
@@ -212,6 +215,10 @@ func routePoolKey(hostPort string, decision routeDecision) string {
 // TCP/HTTP tunnels and SOCKS5 UDP associations:
 // explicit direct/blocked overrides > custom ruleSets > alwaysProxy > implicit local/direct > learned stats.
 func decideInitialRouteForURL(url *URL, siteInfo *VisitCnt, hasParent bool, network string) routeDecision {
+	return decideInitialRouteWithMatcher(url, siteInfo, hasParent, network, ruleManager.Match)
+}
+
+func decideInitialRouteWithMatcher(url *URL, siteInfo *VisitCnt, hasParent bool, network string, matchFn func(string, uint16, string) (RuleAction, string, bool)) routeDecision {
 	if siteInfo != nil && siteInfo != alwaysDirectVisitCnt {
 		if siteInfo.AlwaysDirect() {
 			return routeDecision{mode: routeDirect, reason: "always-direct"}
@@ -221,9 +228,9 @@ func decideInitialRouteForURL(url *URL, siteInfo *VisitCnt, hasParent bool, netw
 		}
 	}
 
-	if url != nil {
+	if url != nil && matchFn != nil {
 		port := parsePortOrZero(url.Port)
-		if act, name, matched := ruleManager.Match(url.Host, port, network); matched {
+		if act, name, matched := matchFn(url.Host, port, network); matched {
 			reason := "ruleset:" + name
 			switch {
 			case act == RuleActionBlock:
@@ -297,6 +304,7 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 	decision := decideInitialRouteForURL(url, siteInfo, hasParent, "tcp")
 	switch decision.mode {
 	case routeBlock:
+		trafficStats.IncBlocked()
 		action, reason = "blocked", decision.reason
 		return nil, errBlockedByRule
 	case routeProxyOnly:
