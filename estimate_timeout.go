@@ -78,7 +78,7 @@ func estimateTimeout(target string, payload []byte) {
 
 	var est time.Duration
 	start := time.Now()
-	c, err := net.DialTimeout("tcp", addr, maxTimeout)
+	c, err := newOutboundDialer(maxTimeout).Dial("tcp", addr)
 	if err != nil {
 		errl.Printf("estimateTimeout: can't connect to %s: %v, network has problem?\n",
 			target, err)

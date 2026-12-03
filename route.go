@@ -22,7 +22,7 @@ func connectDirect2(url *URL, siteInfo *VisitCnt, recursive bool) (net.Conn, err
 	var c net.Conn
 	var err error
 	if siteInfo.AlwaysDirect() {
-		c, err = net.DialTimeout("tcp", url.HostPort, maxTimeout)
+		c, err = newOutboundDialer(maxTimeout).Dial("tcp", url.HostPort)
 	} else {
 		to := getDialTimeout()
 		if siteInfo.OnceBlocked() && to >= defaultDialTimeout {
@@ -33,7 +33,7 @@ func connectDirect2(url *URL, siteInfo *VisitCnt, recursive bool) (net.Conn, err
 			// problems when network condition is bad.
 			to = maxTimeout
 		}
-		c, err = net.DialTimeout("tcp", url.HostPort, to)
+		c, err = newOutboundDialer(to).Dial("tcp", url.HostPort)
 	}
 	if err != nil {
 		debug.Printf("error direct connect to: %s %v\n", url.HostPort, err)
@@ -301,7 +301,7 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 		return nil, errBlockedByRule
 	case routeProxyOnly:
 		reason = decision.reason
-		if protocol == "SOCKS5-RETRY" {
+		if protocol == "SOCKS5-RETRY" || protocol == "TPROXY-RETRY" {
 			action = "retry-proxy"
 		} else {
 			action = "proxy"
@@ -312,7 +312,7 @@ func routeConnectWithMeta(url *URL, siteInfo *VisitCnt, protocol, clientIP strin
 		return parentProxy.connect(url)
 	case routeProxyWithDirectFallback:
 		reason = decision.reason
-		if protocol == "SOCKS5-RETRY" {
+		if protocol == "SOCKS5-RETRY" || protocol == "TPROXY-RETRY" {
 			action = "retry-proxy"
 		} else {
 			action = "proxy"

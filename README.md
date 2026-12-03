@@ -2,12 +2,14 @@
 
 COW 是一个智能 HTTP / SOCKS5 代理服务器，能够自动检测被墙网站，仅对需要翻墙的网站使用二级代理。
 
-当前版本：1.1.2  (modernized)
+当前版本：1.1.3  (modernized)
 
 ## 功能
 
 - **HTTP 监听模式** — 作为标准 HTTP 代理，浏览器设置代理即可使用，支持 PAC 自动配置
 - **SOCKS5 监听模式** — 原生 SOCKS5 服务器，支持 TCP `CONNECT` 与 UDP `UDP ASSOCIATE`（支持 QUIC/HTTP3 与 UDP 转发），支持认证、端口限制与连接后封锁重试
+- **Mixed 监听模式** — 单端口同时兼容 HTTP Proxy（含 `/pac`）与 SOCKS5
+- **Linux TPROXY 透明代理模式** — 原生支持 Linux `IP_TRANSPARENT` TCP + UDP 透明代理，内置零依赖 TLS SNI / HTTP Host / QUIC Initial SNI 首包嗅探与 `SO_MARK` 防环路，零改动接入 COW 智能分流与规则引擎
 - **SOCKS5 二级代理** — 仅支持 SOCKS5 作为上游代理（可选用户名密码认证），支持多个地址（故障自动切换）
 - **智能路由决策** — 自动学习哪些网站被墙，直连和代理动态切换，无需手动维护名单
 - **PAC 自动生成** — 直连成功的域名自动加入 PAC，浏览器可绕过 COW 直连加速
@@ -51,6 +53,12 @@ Unix 系统配置文件为 `~/.cow/rc`，Windows 为 COW 所在目录的 `rc.txt
 # 本地混合代理（单端口同时支持 HTTP / SOCKS5 / PAC）
 # listen = mixed://127.0.0.1:7777
 
+# Linux TPROXY 透明代理（TCP + UDP，可与 mixed 共存）
+# listen = tproxy://0.0.0.0:7893
+# tproxyMark = 255
+# tproxySniff = true
+# tproxySniffTimeout = 150ms
+
 # 本地 HTTP 代理（浏览器代理设置为 http://127.0.0.1:7777）
 listen = http://127.0.0.1:7777
 
@@ -85,7 +93,10 @@ cow -rc /path/to/rc  指定配置文件路径
 
 | 配置项 | 说明 | 示例 |
 |--------|------|------|
-| `listen` | 本地监听地址 | `listen = mixed://127.0.0.1:7777`、`http://...` 或 `socks5://...` |
+| `listen` | 本地监听地址 | `listen = mixed://127.0.0.1:7777`、`tproxy://0.0.0.0:7893`、`http://...` 或 `socks5://...` |
+| `tproxyMark` | Linux TPROXY 出站 socket 的 `SO_MARK` 标记（十进制或 `0xff`，用于绕过本机 `OUTPUT` 链防环路） | `tproxyMark = 255` |
+| `tproxySniff` | TPROXY 是否对 TCP（TLS SNI / HTTP Host）和 UDP（QUIC Initial SNI）执行首包域名嗅探（默认 `true`） | `tproxySniff = true` |
+| `tproxySniffTimeout` | TPROXY TCP 首包嗅探超时时间（默认 `150ms`） | `tproxySniffTimeout = 150ms` |
 | `proxy` | SOCKS5 二级代理 | `proxy = socks5://127.0.0.1:1080` 或 `proxy = socks5://user:pass@host:port` |
 | `socksParent` | 同上，兼容旧配置 | `socksParent = 127.0.0.1:1080` |
 | `alwaysProxy` | 始终使用二级代理 | `alwaysProxy = true` |
@@ -118,9 +129,43 @@ Web 面板直接编译进单个 `cow` 可执行文件，无需任何额外前端
 
 2. **Linux systemd 一键安装部署**（使用仓库自带 [install-service.sh](script/install-service.sh) 与 [cow.service](doc/systemd/cow.service)）：
    ```bash
-   sudo ./script/install-service.sh --binary ./cow-1.1.2-linux-amd64 --proxy socks5://127.0.0.1:1080
+   sudo ./script/install-service.sh --binary ./cow-1.1.3-linux-amd64 --proxy socks5://127.0.0.1:1080
    ```
-   脚本会自动安装到 `/usr/local/bin/cow`，初始化 `/etc/cow/rc`（随机生成 `webAuth` 密码）并注册开机自启 systemd 服务；后续修改规则可执行 `sudo systemctl reload cow`（`SIGHUP` 不中断现有连接）。
+   脚本会自动安装到 `/usr/local/bin/cow`，初始化 `/etc/cow/rc`（随机生成 `webAuth` 密码）并注册开机自启 systemd 服务（已含 `CAP_NET_ADMIN` 权限以支持 TPROXY）；后续修改规则可执行 `sudo systemctl reload cow`（`SIGHUP` 不中断现有连接）。
+
+### Linux TPROXY 透明代理配合规则（nftables 示例）
+
+在 `/etc/cow/rc` 中启用：
+
+```ini
+listen = tproxy://0.0.0.0:7893
+tproxyMark = 255
+```
+
+1. 策略路由（让打了 `fwmark 1` 的数据包进入本地环回交由 COW 接收）：
+
+```bash
+ip rule add fwmark 1 table 100
+ip route add local 0.0.0.0/0 dev lo table 100
+```
+
+2. `nftables` 分流规则（网关转发 `prerouting` + 可选本机劫持 `output`）：
+
+```nft
+table inet cow_tproxy {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } return
+        meta l4proto { tcp, udp } meta mark set 1 tproxy to :7893 accept
+    }
+    chain output {
+        type route hook output priority mangle; policy accept;
+        meta mark 255 return
+        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } return
+        meta l4proto { tcp, udp } meta mark set 1 accept
+    }
+}
+```
 
 ## 手动指定被墙和直连网站
 

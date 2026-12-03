@@ -116,6 +116,8 @@ func buildWebStatus() webStatusResponse {
 			listens = append(listens, "socks5://"+p.Addr())
 		case *mixedProxy:
 			listens = append(listens, "mixed://"+p.Addr())
+		case *tproxyProxy:
+			listens = append(listens, "tproxy://"+p.Addr())
 		default:
 			listens = append(listens, p.Addr())
 		}

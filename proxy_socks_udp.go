@@ -358,7 +358,7 @@ type socksUDPSession struct {
 }
 
 func defaultResolveUDPAddr(host string, port uint16) (net.Addr, error) {
-	return net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	return resolveOutboundUDPAddr(host, port)
 }
 
 func newSocksUDPSession(clientConn net.Conn, clientUDP net.PacketConn, expectedClientIP net.IP, expectedClientPort uint16) *socksUDPSession {
@@ -367,7 +367,7 @@ func newSocksUDPSession(clientConn net.Conn, clientUDP net.PacketConn, expectedC
 		clientUDP:            clientUDP,
 		expectedClientIP:     expectedClientIP,
 		expectedClientPort:   expectedClientPort,
-		listenPacket:         net.ListenPacket,
+		listenPacket:         listenOutboundPacket,
 		associateParent:      parentProxy.associateUDP,
 		associateNamedParent: associateRuleProxyUDP,
 		resolveUDP:           defaultResolveUDPAddr,

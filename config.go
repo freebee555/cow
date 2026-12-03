@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	version               = "1.1.2"
-	defaultListenAddr     = "127.0.0.1:7777"
-	defaultEstimateTarget = "connect.rom.miui.com/generate_204"
-	defaultRaceDelay      = 500 * time.Millisecond
+	version                   = "1.1.3"
+	defaultListenAddr         = "127.0.0.1:7777"
+	defaultEstimateTarget     = "connect.rom.miui.com/generate_204"
+	defaultRaceDelay          = 500 * time.Millisecond
+	defaultTProxySniffTimeout = 150 * time.Millisecond
 )
 
 // allow the same tunnel ports as polipo
@@ -164,6 +165,11 @@ type Config struct {
 	// remote-friendly embedded web status & override dashboard
 	WebAddr string
 	WebAuth string
+
+	// transparent proxy (Linux TPROXY) options
+	TProxyMark         int
+	TProxySniff        bool
+	TProxySniffTimeout time.Duration
 }
 
 var config Config
@@ -198,6 +204,10 @@ func initConfig(rcFile string) {
 	config.RuleCacheDir = filepath.Join(config.dir, "rules")
 
 	config.EstimateTarget = defaultEstimateTarget
+
+	config.TProxyMark = 0
+	config.TProxySniff = true
+	config.TProxySniffTimeout = defaultTProxySniffTimeout
 }
 
 // Whether command line options specifies listen addr
@@ -417,6 +427,25 @@ func (lp listenParser) ListenMixed(val string) {
 	addListenProxy(newMixedProxy(addr, addrInPAC))
 }
 
+func (lp listenParser) ListenTproxy(val string) {
+	if cmdHasListenAddr {
+		return
+	}
+	arr := strings.Fields(val)
+	if len(arr) == 0 {
+		Fatal("empty listen = tproxy:// address")
+	}
+	if len(arr) > 1 {
+		Fatal("too many fields in listen = tproxy://", val)
+	}
+
+	addr := arr[0]
+	if err := checkServerAddr(addr); err != nil {
+		Fatal("listen tproxy server", err)
+	}
+	addListenProxy(newTProxy(addr))
+}
+
 // configParser provides functions to parse options in config file.
 type configParser struct{}
 
@@ -460,6 +489,7 @@ func (p configParser) ParseListen(val string) {
 	if protocol == "" {
 		Fatal("listen has no protocol specified:", val)
 	}
+	protocol = strings.ToLower(protocol)
 
 	methodName := "Listen" + strings.ToUpper(protocol[0:1]) + protocol[1:]
 	method := parser.MethodByName(methodName)
@@ -791,6 +821,26 @@ func (p configParser) ParseWebAuth(val string) {
 		Fatal("webAuth syntax wrong, should be user:password")
 	}
 	config.WebAuth = val
+}
+
+func (p configParser) ParseTproxyMark(val string) {
+	n, err := strconv.ParseInt(strings.TrimSpace(val), 0, 32)
+	if err != nil || n < 0 {
+		Fatalf("tproxyMark invalid %q: must be non-negative integer\n", val)
+	}
+	config.TProxyMark = int(n)
+}
+
+func (p configParser) ParseTproxySniff(val string) {
+	config.TProxySniff = parseBool(val, "tproxySniff")
+}
+
+func (p configParser) ParseTproxySniffTimeout(val string) {
+	d := parseDuration(val, "tproxySniffTimeout")
+	if d <= 0 {
+		Fatalf("tproxySniffTimeout must be > 0, got %v\n", d)
+	}
+	config.TProxySniffTimeout = d
 }
 
 // overrideConfig should contain options from command line to override options

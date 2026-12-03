@@ -306,6 +306,10 @@ func halfCloseOrClose(conn net.Conn, copyErr error) {
 // relaySocksWithRetry mirrors HTTP CONNECT's post-dial GFW detection and
 // buffered ClientHello replay for direct connections when parent proxies exist.
 func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *serverConn) {
+	relayTunnelWithRetry(clientConn, url, siteInfo, sv, "SOCKS5-RETRY")
+}
+
+func relayTunnelWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *serverConn, retryProto string) {
 	if !sv.maybeFake() {
 		defer sv.Close()
 		relayBidirectional(clientConn, sv)
@@ -332,7 +336,7 @@ func relaySocksWithRetry(clientConn net.Conn, url *URL, siteInfo *VisitCnt, sv *
 		_ = clientConn.SetReadDeadline(zeroTime)
 
 		if !partial && !parentProxy.empty() && canReplayTunnelBytes(retryBuf.Bytes()) {
-			if newSrvConn, err := routeConnectWithMeta(url, siteInfo, "SOCKS5-RETRY", remoteHost(clientConn.RemoteAddr())); err == nil {
+			if newSrvConn, err := routeConnectWithMeta(url, siteInfo, retryProto, remoteHost(clientConn.RemoteAddr())); err == nil {
 				newSV := newServerConn(newSrvConn, url.HostPort, siteInfo)
 				if debug {
 					debug.Printf("socks5 retry %s via %s %d concurrent connections\n",

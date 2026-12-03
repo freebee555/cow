@@ -523,7 +523,7 @@ func (sp *socksParent) dialAndHandshakeContext(ctx context.Context, targetLabel 
 		if socksParentDialer != nil {
 			c, err = socksParentDialer("tcp", sp.server, dialTO)
 		} else {
-			c, err = (&net.Dialer{Timeout: dialTO}).DialContext(ctx, "tcp", sp.server)
+			c, err = newOutboundDialer(dialTO).DialContext(ctx, "tcp", sp.server)
 		}
 		if err != nil {
 			if ctx.Err() == nil {
@@ -847,7 +847,7 @@ func (sp *socksParent) associateUDP() (*socksUDPAssoc, error) {
 		return nil, err
 	}
 
-	relayAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(relayHost, strconv.Itoa(int(relayPort))))
+	relayAddr, err := resolveOutboundUDPAddr(relayHost, relayPort)
 	if err != nil {
 		c.Close()
 		return nil, err

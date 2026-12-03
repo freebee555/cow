@@ -987,7 +987,7 @@ func newRuleSetHTTPTransport(dialContext func(context.Context, string, string) (
 func fetchRuleSetDirect(ctx context.Context, rawURL string, timeout time.Duration) ([]byte, error) {
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	tr := newRuleSetHTTPTransport(nil)
+	tr := newRuleSetHTTPTransport(newOutboundDialer(timeout).DialContext)
 	defer tr.CloseIdleConnections()
 	return fetchURLWithClient(dctx, &http.Client{Timeout: timeout, Transport: tr}, rawURL)
 }
